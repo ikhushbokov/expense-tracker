@@ -17,22 +17,21 @@ from expense_ai.database import repository, session_scope
 from expense_ai.finance import (
     biggest_expenses,
     build_monthly_summary,
-    build_summary_for_range,
     format_amount,
     get_balances,
     get_net_worth,
     known_categories,
-    month_over_month_insights,
     no_spend_streak_days,
     render_summary,
 )
 from expense_ai.handlers.common import restrict_to_owner
 from expense_ai.handlers.edit_search import handle_export
+from expense_ai.handlers.summary import month_summary_view, week_summary_view
 from expense_ai.history import day_keyboard, render_day_text
 from expense_ai.income import render_month_income_text
-from expense_ai.keyboards import month_nav_keyboard, week_nav_keyboard
+from expense_ai.keyboards import month_nav_keyboard
 from expense_ai.models.schemas import ExportIntent
-from expense_ai.periods import month_range, week_range, week_start
+from expense_ai.periods import week_start
 from expense_ai.reports import category_pie_chart
 
 WELCOME_MESSAGE = (
@@ -116,27 +115,17 @@ async def handle_today_command(update: Update, context: ContextTypes.DEFAULT_TYP
 @restrict_to_owner
 async def handle_week_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     monday = week_start(dt.date.today())
-    start, end = week_range(monday)
     with session_scope() as session:
-        summary = build_summary_for_range(session, start=start, end=end, label=f"Week of {monday.strftime('%b %d, %Y')}")
-    await update.effective_message.reply_text(
-        render_summary(summary), reply_markup=week_nav_keyboard("summary_week", monday)
-    )
+        text, markup = week_summary_view(session, monday)
+    await update.effective_message.reply_text(text, reply_markup=markup)
 
 
 @restrict_to_owner
 async def handle_month_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     today = dt.date.today()
-    start, end = month_range(today.year, today.month)
     with session_scope() as session:
-        summary = build_summary_for_range(session, start=start, end=end, label=today.strftime("%B %Y"))
-        insights = month_over_month_insights(session, year=today.year, month=today.month)
-    text = render_summary(summary)
-    if insights:
-        text += "\n\nCompared to last month\n" + "\n".join(insights)
-    await update.effective_message.reply_text(
-        text, reply_markup=month_nav_keyboard("summary_month", today.year, today.month)
-    )
+        text, markup = month_summary_view(session, today.year, today.month)
+    await update.effective_message.reply_text(text, reply_markup=markup)
 
 
 @restrict_to_owner

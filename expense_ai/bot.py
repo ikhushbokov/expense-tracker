@@ -39,7 +39,12 @@ from expense_ai.handlers.income import handle_income_callback
 from expense_ai.handlers.photo import handle_photo
 from expense_ai.handlers.retry import retry_pending_messages
 from expense_ai.handlers.scheduled import send_daily_summary, send_month_end_summary, send_monthly_reconciliation_prompt
-from expense_ai.handlers.summary import handle_month_summary_callback, handle_week_summary_callback
+from expense_ai.handlers.summary import (
+    handle_category_back_callback,
+    handle_category_drill_callback,
+    handle_month_summary_callback,
+    handle_week_summary_callback,
+)
 from expense_ai.handlers.text import handle_text
 from expense_ai.logging_setup import setup_logging
 
@@ -83,6 +88,8 @@ def build_application() -> Application:
     application.add_handler(CallbackQueryHandler(handle_income_callback, pattern=r"^income:"))
     application.add_handler(CallbackQueryHandler(handle_month_summary_callback, pattern=r"^summary_month:"))
     application.add_handler(CallbackQueryHandler(handle_week_summary_callback, pattern=r"^summary_week:"))
+    application.add_handler(CallbackQueryHandler(handle_category_drill_callback, pattern=r"^catdrill:"))
+    application.add_handler(CallbackQueryHandler(handle_category_back_callback, pattern=r"^catback:"))
     application.add_handler(CallbackQueryHandler(handle_sync_callback, pattern=r"^sync:"))
     application.add_handler(CallbackQueryHandler(handle_recategorize_callback, pattern=r"^recat:"))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))

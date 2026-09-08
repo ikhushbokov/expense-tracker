@@ -79,6 +79,10 @@ free text — instant, and no LLM involved.
 - **Month-over-month insights**: `/month` (and the month-end recap) call
   out how this month's spending compares to last month, overall and by
   category.
+- **Category drill-down**: on `/month` or `/week`, tap any category to see
+  every expense in it for that period (date, amount, description) — handy
+  for a vague bucket like "Other" you don't recognize at a glance. A
+  "back" button returns to the summary.
 - **No-spend streaks**: `/today` and the daily recap note how many days
   it's been since your last expense.
 - **Proactive scheduled messages**: an evening spending recap, a month-end

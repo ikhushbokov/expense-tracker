@@ -55,3 +55,47 @@ def week_nav_keyboard(callback_prefix: str, monday: dt.date) -> InlineKeyboardMa
             )
         )
     return InlineKeyboardMarkup([buttons])
+
+
+def category_drill_keyboard(
+    nav_markup: InlineKeyboardMarkup, *, period_type: str, period_value: str, categories: list[str]
+) -> InlineKeyboardMarkup:
+    """A /month or /week summary's nav row(s) (prev/next, see
+    month_nav_keyboard/week_nav_keyboard above) plus one button per
+    category -- tapping one drills into that category's individual
+    expenses for the same period (handlers/summary.py's
+    handle_category_drill_callback). ``period_type`` is "month" or "week";
+    ``period_value`` is "YYYY-MM" or the week's Monday in ISO format --
+    same encoding month_nav_keyboard/week_nav_keyboard already use for
+    "summary_month:"/"summary_week:", reused here so the drill callback
+    can jump straight back into the right period.
+
+    Deduplicates by category name (a category can appear more than once in
+    category_totals if it has expenses in more than one currency) since
+    the drill-down itself lists every currency together -- one button per
+    category, not per currency.
+    """
+    rows = list(nav_markup.inline_keyboard)
+    seen: set[str] = set()
+    row: list[InlineKeyboardButton] = []
+    for category in categories:
+        if category in seen:
+            continue
+        seen.add(category)
+        row.append(
+            InlineKeyboardButton(category, callback_data=f"catdrill:{period_type}:{period_value}:{category}")
+        )
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
+def category_back_keyboard(*, period_type: str, period_value: str) -> InlineKeyboardMarkup:
+    """Single "back to the summary" button shown on a category drill-down
+    view -- see category_drill_keyboard above for the callback encoding."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("◀ Back to summary", callback_data=f"catback:{period_type}:{period_value}")]]
+    )

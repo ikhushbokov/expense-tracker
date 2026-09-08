@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 from expense_ai.database import repository, session_scope
 from expense_ai.finance import (
     biggest_expenses,
@@ -9,6 +11,7 @@ from expense_ai.finance import (
     coerce_category,
     get_balances,
     known_categories,
+    render_category_detail,
     total_expenses_by_currency,
     total_income_by_currency,
 )
@@ -95,3 +98,51 @@ def test_biggest_expenses_sorted_desc():
 def test_empty_database_has_no_balance():
     with session_scope() as s:
         assert get_balances(s) == {}
+
+
+def test_render_category_detail_lists_each_expense_with_date_amount_description():
+    with session_scope() as s:
+        repository.add_expense(
+            s, amount=85_000, currency="UZS", category="Food", description="Groceries",
+            when=dt.datetime(2026, 8, 5, 12, 0),
+        )
+        repository.add_expense(
+            s, amount=15_000, currency="UZS", category="Food", description="Coffee",
+            when=dt.datetime(2026, 8, 20, 9, 30),
+        )
+        repository.add_expense(
+            s, amount=999, currency="UZS", category="Transport", description="Taxi",
+            when=dt.datetime(2026, 8, 10, 8, 0),
+        )
+
+    with session_scope() as s:
+        start, end = dt.datetime(2026, 8, 1), dt.datetime(2026, 9, 1)
+        text = render_category_detail(s, category="Food", start=start, end=end, period_label="August 2026")
+
+    assert "Food" in text
+    assert "Groceries" in text and "85,000 UZS" in text
+    assert "Coffee" in text and "15,000 UZS" in text
+    assert "Taxi" not in text  # different category, must not leak in
+    assert "Total: 100,000 UZS" in text
+    # chronological order: earlier expense (Aug 5) listed before the later one (Aug 20)
+    assert text.index("Groceries") < text.index("Coffee")
+
+
+def test_render_category_detail_with_no_expenses():
+    with session_scope() as s:
+        start, end = dt.datetime(2026, 8, 1), dt.datetime(2026, 9, 1)
+        text = render_category_detail(s, category="Food", start=start, end=end, period_label="August 2026")
+    assert "No expenses in this category." in text
+
+
+def test_render_category_detail_excludes_expenses_outside_the_period():
+    with session_scope() as s:
+        repository.add_expense(
+            s, amount=50_000, currency="UZS", category="Food", description="July grocery run",
+            when=dt.datetime(2026, 7, 31, 23, 0),
+        )
+    with session_scope() as s:
+        start, end = dt.datetime(2026, 8, 1), dt.datetime(2026, 9, 1)
+        text = render_category_detail(s, category="Food", start=start, end=end, period_label="August 2026")
+    assert "July grocery run" not in text
+    assert "No expenses in this category." in text

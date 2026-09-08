@@ -320,3 +320,34 @@ def render_summary(summary: MonthlySummary) -> str:
         lines.append(format_amount(0, "—"))
 
     return "\n".join(lines)
+
+
+def render_category_detail(
+    session: Session, *, category: str, start: dt.datetime | None, end: dt.datetime | None, period_label: str
+) -> str:
+    """Every expense in ``category`` within [start, end) -- date, amount,
+    and description -- for the /month and /week "tap a category to see
+    what's in it" drill-down. Grouped by currency only in the total line;
+    the per-currency case is rare enough not to warrant separate sections
+    (see this module's docstring on amounts being additive, not converted).
+    """
+    expenses = sorted(
+        repository.list_expenses(session, start=start, end=end, category=category), key=lambda e: e.datetime
+    )
+
+    lines = [f"\U0001F50D {category} — {period_label}", ""]
+    if not expenses:
+        lines.append("No expenses in this category.")
+        return "\n".join(lines)
+
+    for expense in expenses:
+        description = expense.description or "(no description)"
+        lines.append(f"{expense.datetime.strftime('%b %d')}  {format_amount(expense.amount, expense.currency)} — {description}")
+
+    totals: dict[str, float] = defaultdict(float)
+    for expense in expenses:
+        totals[expense.currency] += expense.amount
+    lines.append("")
+    lines.append("Total: " + ", ".join(format_amount(v, c) for c, v in totals.items()))
+
+    return "\n".join(lines)

@@ -124,6 +124,33 @@ other photo back to typing the expense. Don't reintroduce either without
 checking this is still true — see the "Product preferences" section below
 for the general LLM-minimization direction this bot is moving in.
 
+### Category drill-down (`/month`, `/week`)
+
+`handlers/summary.py`'s `month_summary_view`/`week_summary_view` build a
+summary's `(text, markup)` together — the markup is the period's nav row
+(`keyboards.month_nav_keyboard`/`week_nav_keyboard`) plus one button per
+category from `keyboards.category_drill_keyboard`, so a category is always
+tappable, not just after a page/drill round trip. `handlers/commands.py`'s
+`handle_month_command`/`handle_week_command` call these same two functions
+for the very first `/month`/`/week` message — don't reimplement that view
+separately there, or the first message and later pages/drills will drift
+apart.
+
+Tapping a category (`catdrill:{month|week}:{period_value}:{category}`,
+handled by `handle_category_drill_callback`) swaps the card for
+`finance.render_category_detail`'s output — every expense in that
+category for the same period, date/amount/description, via a single
+`repository.list_expenses(category=...)` call (no new query surface
+needed). A "back" button (`catback:...`, `handle_category_back_callback`)
+calls `month_summary_view`/`week_summary_view` again to restore the
+summary exactly as it was. `period_value` reuses the same encoding
+`summary_month:`/`summary_week:` already use ("YYYY-MM" / the week's
+Monday in ISO format) so the drill/back callbacks can jump straight back
+into the right period without a third format to keep in sync.
+
+Not wired into `/today` or `/income` — scoped to `/month`/`/week` only,
+matching where the request for this came from.
+
 ### Resilience / outage queue
 
 If the LLM is unreachable, `parser.parse_message` raises `llm.LLMError`;
