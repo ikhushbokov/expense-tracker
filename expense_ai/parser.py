@@ -51,15 +51,21 @@ Return JSON with a "type" field set to exactly one of:
   if they expect it back (e.g. "Gave Aziz 300,000, he'll pay me back",
   "Lent my brother 500,000") -- treat that as a plain expense against
   "Other" unless a better category fits; when they get repaid later,
-  that's a separate "income" message at that point. Fields: amount
+  that's a separate "income" message at that point. The same goes the
+  other way: the user PAYING BACK money they borrowed or owe ("505k
+  payed of borrowed money", "paid off my debt", "repaid Vali 200k") is
+  money going out, so it's an expense (category "Other"), never income --
+  even though the message contains the word "borrowed". Fields: amount
   (number, positive, in the currency mentioned or default), currency
   (ISO-ish code or symbol, e.g. "UZS", "USD"), category (one of the valid
   categories), description (short, e.g. "Groceries", "Taxi ride").
 - "income": user received money -- salary, freelance, gift, someone
   repaying a loan ("Aziz paid me back", "Vali returned the 200k"), or
   money borrowed from someone else (they received it, they'll owe it
-  back later -- that's still money in hand now). Fields: amount,
-  currency, description.
+  back later -- that's still money in hand now). Decide by who is
+  paying whom: money arriving in the user's hands is income, money
+  leaving it is an expense -- the word "borrowed" or "debt" alone never
+  decides which. Fields: amount, currency, description.
 - "set_balance": user is declaring/correcting their actual real-world
   balance or savings rather than reporting a transaction -- e.g. listing
   card/account totals ("I have two cards, 9710 card: 411k, 3901 card:

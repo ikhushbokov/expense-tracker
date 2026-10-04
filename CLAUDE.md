@@ -51,7 +51,13 @@ balance logic.
   favor of this simpler model, at the cost of lending/repayment briefly
   distorting a month's spend/income totals — an accepted tradeoff given
   how rarely it happens. Don't reintroduce a separate debt ledger without
-  discussing it first.
+  discussing it first. Because there's no ledger, the only thing telling
+  an expense from an income here is *direction*, and the word "borrowed"
+  doesn't carry it: "Borrowed 200k from Vali" is money in, but "505k payed
+  of borrowed money" is the user paying a loan off — money out (this was
+  booked as income once, inflating the balance by the amount that had just
+  left). `local_parser._try_debt_repayment` owns that case: it logs only the
+  unmistakable "I'm repaying" shape and otherwise abstains to the LLM.
 
 ### Categories are dynamic, not just the fixed list
 

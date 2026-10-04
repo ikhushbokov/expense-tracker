@@ -359,6 +359,73 @@ def test_borrowed_triggers_income():
     assert intent.amount == 200000
 
 
+# --- loan repayment direction ---------------------------------------------
+# "borrowed" is the income trigger for *receiving* a loan, but paying one
+# off is money out. These pin the cases that went wrong in real use.
+
+
+@pytest.mark.parametrize(
+    "text, amount",
+    [
+        ("505k payed of borrowed money", 505_000),  # the real message that was booked as income
+        ("paid off my debt 300k", 300_000),
+        ("paid back the borrowed money 505k", 505_000),
+        ("I repaid my loan 200000", 200_000),
+        ("returned the borrowed money 300000", 300_000),
+    ],
+)
+def test_repaying_your_own_loan_is_an_expense_not_income(text, amount):
+    with session_scope() as s:
+        intent = local_parser.try_parse_locally(s, text)
+    assert intent is not None
+    assert intent.type == "expense"
+    assert intent.amount == amount
+    assert intent.category == "Other"
+    assert intent.category_confirmed is True  # no recategorize prompt for a repayment
+
+
+def test_loan_repayment_keeps_the_users_wording_as_the_description():
+    with session_scope() as s:
+        intent = local_parser.try_parse_locally(s, "505k payed of borrowed money")
+    assert intent.description == "Payed of borrowed money"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Vali paid back 300000",  # someone else paying -> would be income, not an expense
+        "Vali paid back the money he borrowed 300000",
+        "Vali's debt paid off 300000",
+        "Aziz returned 300000",
+        "returned 300000 to Aziz",  # could be either direction without more context
+        "500k borrowed to pay off debt",  # borrowing is the event: money came IN
+        "debt 500000",
+    ],
+)
+def test_repayment_with_unclear_direction_abstains(text):
+    """A wrong guess flips the sign of a balance change, so anything where
+    the words don't settle who is paying whom goes to the LLM instead."""
+    with session_scope() as s:
+        assert local_parser.try_parse_locally(s, text) is None
+
+
+def test_someone_paying_you_back_the_loan_is_still_income():
+    with session_scope() as s:
+        intent = local_parser.try_parse_locally(s, "Aziz paid me back the loan 300000")
+    assert intent is not None
+    assert intent.type == "income"
+
+
+def test_return_in_an_ordinary_expense_is_not_mistaken_for_a_repayment():
+    """"return"/"paid" only matter next to a loan word -- they appear in
+    plain expenses all the time."""
+    with session_scope() as s:
+        taxi = local_parser.try_parse_locally(s, "30000 return taxi")
+        app = local_parser.try_parse_locally(s, "40000 SSTP paid app")
+    assert taxi is not None and taxi.type == "expense"
+    assert app is not None and app.type == "expense"
+
+
 # --- undo/delete last X --------------------------------------------------
 
 

@@ -33,7 +33,12 @@ Lending/borrowing money isn't its own category here at all anymore --
 per an explicit product decision, it's just a plain expense (lending) or
 income (getting repaid/borrowing), same as any other. There's no
 person-name extraction to get right, because there's no separate ledger
-that needs a name to look someone's balance up in.
+that needs a name to look someone's balance up in. What does need getting
+right is *direction*: paying a loan off is money out even though the
+message says "borrowed" (the income trigger for receiving one), and "Vali
+paid back 300k" is money in. Anything pairing a loan word with a
+pay/return verb goes through _try_debt_repayment, which logs only the
+unmistakable "I'm repaying" case and otherwise abstains.
 
 One explicit convention on top of the expense parser's inferred-from-
 history path: if the text left after the amount is removed *ends* with
@@ -108,7 +113,15 @@ _NON_EXPENSE_SIGNALS: tuple[str, ...] = (
     # transfer
     " transfer", " move ", "into savings", "from balance", "from savings",
     # ambiguous-direction debt phrasing -- not confidently expense or income
-    " owe", "loan",
+    " owe", "loan", "debt",
+    # repayment verbs: who pays whom decides expense vs income ("Vali paid
+    # back 300k" is money in, "paid back Vali 300k" is money out) and the
+    # words alone don't settle it. The one confident case -- the user
+    # repaying their own loan -- is caught earlier by _try_debt_repayment,
+    # and "paid me back" is an income trigger checked before this list.
+    # "paid of" also matches "paid off" (and the common typo of it).
+    "paid back", "payed back", "pay back", "repaid", "repay", "paid of",
+    "payed of", "pay of", "returned", "gave back", "give back",
     # savings_goal doesn't exist as an intent anymore, but "savings goal" /
     # "my goal" is a statement of intent, not a transaction -- still not an
     # expense. "saving <amount> for <thing>" is handled separately by
@@ -126,8 +139,38 @@ _NON_EXPENSE_SIGNALS: tuple[str, ...] = (
 
 _INCOME_TRIGGERS: tuple[str, ...] = (
     "salary", "got paid", "payment came", "freelance", "income", "bonus",
-    # repayment/borrowing: money landing in your hands, whichever way
+    # repayment/borrowing: money landing in your hands. "borrowed" alone
+    # means you received it ("Borrowed 200k from Vali"); once a pay/return
+    # verb joins it ("payed of borrowed money") the direction flips, which
+    # is why try_parse_locally runs _try_debt_repayment before this list.
     "paid me back", "paid me", "borrowed",
+)
+
+# --- loan repayment direction ----------------------------------------------
+# "505k payed of borrowed money" is the user paying a loan OFF (money out),
+# yet "borrowed" is also the income trigger for "Borrowed 200k from Vali"
+# (money in) -- so it was logged as income and the balance went UP by the
+# amount that had just left. Any message pairing a loan word with a
+# pay/return verb is therefore routed through _try_debt_repayment, which
+# either confidently logs the user's own repayment or abstains; it never
+# falls through to the income trigger or the plain-expense path, where the
+# bare word "borrowed" would decide.
+_LOAN_WORD_RE = re.compile(r"\b(?:borrow\w*|debt|loan)\b")
+_PAY_VERB_RE = re.compile(r"\b(?:paid|payed|pay|repaid|repay|returned|return|gave|give|settled|settle)\b")
+# Someone paying/returning money TO the user is income; _try_income owns that.
+_PAID_TO_ME_RE = re.compile(r"\b(?:paid|payed|repaid|returned|gave)\s+me\b")
+# Any pronoun/possessive that puts another person in the sentence ("he
+# borrowed", "Vali's debt") -- then it's unclear who owes whom. Abstain.
+_OTHER_PARTY_RE = re.compile(r"\b(?:me|he|she|they|his|her|their|him|them)\b|'s\b")
+# "borrowed 500k to pay off debt": borrowing is the event, repaying only the
+# purpose -- money came in, so this is not a repayment.
+_PURPOSE_RE = re.compile(r"\bto\s+(?:pay|repay|return|give|settle)\b")
+# A repayment message with no stated subject starts with the amount or the
+# verb ("505k payed of borrowed money", "paid off my debt 300k") or with "I".
+# Starting with anything else usually means a name is the subject
+# ("Vali paid back the money he borrowed") -- the other party is paying.
+_OWN_SUBJECT_STARTS = frozenset(
+    {"i", "we", "paid", "payed", "pay", "repaid", "repay", "returned", "return", "gave", "give", "just", "already", "finally"}
 )
 
 _EXPORT_FORMAT_WORDS: tuple[tuple[str, str], ...] = (
@@ -363,6 +406,38 @@ def _try_expense(session: Session, stripped: str) -> ExpenseIntent | None:
     )
 
 
+def _mentions_loan_repayment(padded: str) -> bool:
+    """A loan word AND a pay/return verb, with nobody paying *the user* --
+    the shape where "borrowed" stops meaning money-in. See the
+    loan-repayment-direction notes above _LOAN_WORD_RE."""
+    return (
+        _LOAN_WORD_RE.search(padded) is not None
+        and _PAY_VERB_RE.search(padded) is not None
+        and _PAID_TO_ME_RE.search(padded) is None
+    )
+
+
+def _try_debt_repayment(stripped: str, padded: str) -> ExpenseIntent | None:
+    """The user paying their own loan/debt back: money out, so an expense.
+    Returns None (abstain to the LLM) unless it's unmistakably the user
+    doing the paying -- an unstated subject, no one else in the sentence,
+    and repaying as the event rather than the purpose. Logged as "Other"
+    and treated as confirmed: that's where lending/borrowing lives by
+    product decision, so a recategorize prompt would only be noise."""
+    if _OTHER_PARTY_RE.search(padded) or _PURPOSE_RE.search(padded):
+        return None
+    first_word = re.sub(r"[^\w']", "", stripped.split()[0].lower())
+    if not (first_word[:1].isdigit() or first_word in _OWN_SUBJECT_STARTS):
+        return None
+    extracted = _extract_amount(stripped)
+    if extracted is None:
+        return None
+    amount, remaining = extracted
+    currency = _detect_currency(stripped) or settings.default_currency
+    description = _clean_description(remaining) or "Debt repayment"
+    return ExpenseIntent(amount=amount, currency=currency, category="Other", description=description)
+
+
 def _try_income(stripped: str, padded: str) -> IncomeIntent | None:
     if not any(trigger in padded for trigger in _INCOME_TRIGGERS):
         return None
@@ -464,6 +539,13 @@ def try_parse_locally(session: Session, text: str) -> AnyIntent | None:
     chart_intent = _try_chart(padded)
     if chart_intent is not None:
         return chart_intent
+
+    # Before income: "borrowed" is an income trigger, but "payed of borrowed
+    # money" is the opposite. For these messages the only outcomes are a
+    # confident expense or abstaining -- never falling through to the
+    # "borrowed" shortcut below.
+    if _mentions_loan_repayment(padded):
+        return _try_debt_repayment(stripped, padded)
 
     income_intent = _try_income(stripped, padded)
     if income_intent is not None:
