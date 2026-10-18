@@ -76,6 +76,7 @@ from expense_ai.finance import coerce_category, format_amount, get_balances, rec
 from expense_ai.handlers.common import restrict_to_owner
 from expense_ai.handlers.text import UNREACHABLE_MESSAGE
 from expense_ai.llm import LLMError, llm_client
+from expense_ai.local_parser import categorize_description
 from expense_ai.parser import parse_message
 
 logger = logging.getLogger(__name__)
@@ -337,20 +338,30 @@ async def handle_missed_transaction_description(message: Message, kind: str, amo
     """Consumes the user's reply to "What was this ... for?" (see the
     "expense"/"income" branch of handle_sync_callback above) and logs the
     amount decided at sync time -- never re-derived from this reply --
-    with a category best-effort guessed from the description via the same
-    LLM path as a normal typed expense, falling back to "Other" if that
-    fails."""
+    with a category best-effort guessed from the description: local_parser
+    first (free, and still works when the LLM provider is down), then the
+    same LLM path as a normal typed expense, then "Other" if both fail.
+    When the local parser places it, the user's own wording is kept as the
+    description and the LLM isn't called at all."""
     category = "Other"
     final_description = description
-    try:
-        intent = await parse_message(f"Log a {kind} of exactly {amount} {currency} for: {description}")
-        if kind == "expense" and intent.type == "expense":
-            category = intent.category
-            final_description = intent.description or description
-        elif kind == "income" and intent.type == "income":
-            final_description = intent.description or description
-    except LLMError as exc:
-        logger.warning("LLM unreachable while categorizing missed %s, falling back to 'Other': %s", kind, exc)
+    local_category = None
+    if kind == "expense":
+        with session_scope() as session:
+            local_category = categorize_description(session, description)
+
+    if local_category is not None:
+        category = local_category
+    else:
+        try:
+            intent = await parse_message(f"Log a {kind} of exactly {amount} {currency} for: {description}")
+            if kind == "expense" and intent.type == "expense":
+                category = intent.category
+                final_description = intent.description or description
+            elif kind == "income" and intent.type == "income":
+                final_description = intent.description or description
+        except LLMError as exc:
+            logger.warning("LLM unreachable while categorizing missed %s, falling back to 'Other': %s", kind, exc)
 
     with session_scope() as session:
         if kind == "expense":

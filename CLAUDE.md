@@ -89,6 +89,14 @@ resolved it still doesn't call the LLM — it logs the expense as "Other"
 with `category_confirmed=False`, and `dispatch.py` attaches a one-tap
 recategorize keyboard instead of asking the LLM to guess.
 
+The "What was this for?" step after `/sync`'s "log missed expense" button
+(`balance_sync.handle_missed_transaction_description`) also tries
+`local_parser.categorize_description` before the LLM. It used to be
+LLM-only with an "Other" fallback, so while the provider was returning
+404s every missed expense landed in Other — "Groceries" included. The
+user's own wording is kept as the description when the local parser places
+it; the LLM is only consulted when it abstains.
+
 ### Local `/sync` screenshot OCR (`card_ocr.py`)
 
 `handlers/balance_sync.py` tries `card_ocr.extract_card_read` before its

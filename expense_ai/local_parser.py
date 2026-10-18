@@ -510,6 +510,33 @@ def _try_chart(padded: str) -> ChartIntent | None:
     return ChartIntent(chart_type=chart_type, period=period)
 
 
+def categorize_description(session: Session, description: str) -> str | None:
+    """Category for an expense whose amount and intent are already known
+    and only the description needs placing -- the "what was this for?"
+    reply after /sync's "log missed expense" button. The same two rules
+    _try_expense uses (an explicit trailing category word, then the
+    history vote), and the same paranoia: None means "not sure", never a
+    guess, so the caller can fall back to the LLM.
+
+    Exists because that step used to ask the LLM alone and fall back to
+    "Other" when it failed, so with the provider down every missed expense
+    landed in Other -- "Groceries" and "transportation expenses" included,
+    words this module already resolves from history. Unlike
+    try_parse_locally there's no intent to second-guess here (the button
+    already said "expense"), so the _NON_EXPENSE_SIGNALS guard doesn't
+    apply."""
+    if not settings.local_parser_enabled:
+        return None
+    text = description.strip()
+    if not text:
+        return None
+    explicit = _split_explicit_category(session, text)
+    if explicit is not None:
+        return explicit[0]
+    resolved = _resolve_category(session, text)
+    return resolved[0] if resolved is not None else None
+
+
 def try_parse_locally(session: Session, text: str) -> AnyIntent | None:
     """Attempt to classify ``text`` locally, without the LLM, across the
     handful of intent shapes covered here (expense, income, "undo/delete
