@@ -31,6 +31,19 @@ known, see _render_breakdown) rather than only showing the total: a single
 misread digit is invisible in a summed figure, and this is the step where
 the user can still catch it before anything is applied.
 
+Cards can be left out of the total: each card is a button under the
+message, and tapping it re-renders the whole message (breakdown, total,
+difference, and the apply/log buttons) with that card not counted. The
+read is stored (SyncRead) so the buttons only carry an id and an index --
+four amounts won't fit in callback_data's 64 bytes -- and every render,
+first or after a tap, goes through _render_sync_view so the buttons on
+screen always match the total shown. Exclusion is applied *after* the read
+is verified, so card_ocr's every-card-found guard still sees the whole
+screenshot. It only ever changes which amounts are summed for this one
+sync; the "sync anyway" correction records which cards were left out in its
+note, so the gap between your cards and the tracked balance stays
+explainable later.
+
 A mismatch isn't applied blindly: it's usually either (a) something
 genuinely unaccounted for (a bank fee, cashback, a correction with no
 real transaction behind it) or (b) a transaction the user forgot to log
@@ -64,9 +77,11 @@ from __future__ import annotations
 
 import base64
 import logging
+from dataclasses import dataclass
 
 from pydantic import BaseModel
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from expense_ai.card_ocr import extract_card_read
@@ -195,26 +210,117 @@ async def handle_sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         "\U0001F4B3 Tracked balance: " + tracked + "\n\n"
         "Send a screenshot of your cards/accounts total in the next 10 minutes and I'll compare it "
         "to the tracked balance (summed across all cards) -- no caption needed. You can also caption "
-        "any photo \"sync\" to trigger this without the command."
+        "any photo \"sync\" to trigger this without the command.\n\n"
+        "Don't want a card counted? Tap it in the result to leave it out of the total."
     )
 
 
-def _render_breakdown(extracted: _CardAmounts, currency: str) -> str:
+def _card_name(index: int, amounts: list[float], labels: list[str], currency: str) -> str:
+    """How a card is referred to in buttons and notes: its last-4 when the
+    read knew it, else its amount (the LLM path doesn't report card
+    numbers, and an amount is still unambiguous next to the breakdown)."""
+    label = labels[index] if index < len(labels) else ""
+    return label or format_amount(amounts[index], currency)
+
+
+def _render_breakdown(amounts: list[float], labels: list[str], excluded: frozenset[int], currency: str) -> str:
     """Every balance that was read, one per line, labelled with its card
-    where known. Shown in the reply so a misread digit is catchable before
-    anything is applied -- the summed total alone hides exactly that."""
+    where known, with left-out cards marked. Shown in the reply so a
+    misread digit is catchable before anything is applied -- the summed
+    total alone hides exactly that."""
     lines = []
-    for index, amount in enumerate(extracted.amounts):
-        label = extracted.labels[index] if index < len(extracted.labels) else ""
+    for index, amount in enumerate(amounts):
+        label = labels[index] if index < len(labels) else ""
         formatted = format_amount(amount, currency)
-        lines.append(f"  • {label}: {formatted}" if label else f"  • {formatted}")
+        entry = f"{label}: {formatted}" if label else formatted
+        lines.append(f"  🚫 {entry} (not counted)" if index in excluded else f"  • {entry}")
     return "\n".join(lines)
+
+
+def _toggle(excluded: frozenset[int], index: int, count: int) -> frozenset[int] | None:
+    """The exclusion set after tapping card ``index``, or None if that tap
+    isn't allowed -- leaving every card out would "sync" the balance to
+    zero, which is never what a tap means."""
+    if index in excluded:
+        return excluded - {index}
+    if len(excluded) + 1 >= count:
+        return None
+    return excluded | {index}
+
+
+def _render_sync_view(
+    *,
+    read_id: int,
+    amounts: list[float],
+    labels: list[str],
+    excluded: frozenset[int],
+    currency: str,
+    current: float,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """The sync message for one read under one exclusion choice: itemized
+    breakdown, comparison against the tracked balance, the action buttons,
+    and a toggle button per card. Called for the first reply and again on
+    every card tap, so the message can never drift from what a tap changed.
+    The apply/log buttons carry their amount in callback_data as always --
+    regenerated here on each render, so whichever buttons are on screen
+    match the total shown above them."""
+    total = round(sum(a for i, a in enumerate(amounts) if i not in excluded), 2)
+    delta = round(total - current, 2)
+    counted = f" ({len(amounts) - len(excluded)} of {len(amounts)} cards)" if excluded else ""
+    breakdown = _render_breakdown(amounts, labels, excluded, currency)
+    can_toggle = len(amounts) > 1
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if delta == 0:
+        text = (
+            "✅ Already in sync — tracked balance matches your cards: "
+            f"{format_amount(total, currency)}{counted}.\n\n"
+            f"Read from the screenshot:\n{breakdown}"
+        )
+    else:
+        missing = delta < 0  # tracked balance is higher than reality -> likely an unlogged expense
+        kind = "expense" if missing else "income"
+        text = (
+            "⚠️ Balance mismatch\n\n"
+            f"Read from the screenshot:\n{breakdown}\n\n"
+            f"Tracked: {format_amount(current, currency)}\n"
+            f"From your cards: {format_amount(total, currency)}{counted}\n"
+            f"Difference: {format_amount(abs(delta), currency)} ({'missing' if missing else 'extra'})\n\n"
+            f"Sync anyway (an unexplained correction, not counted as income/spending), or log the "
+            f"difference as a missed {kind} instead?"
+        )
+        # Only when something is left out does the apply button carry the
+        # read id -- that's what lets the correction's note say which cards
+        # weren't counted. Without exclusions the callback is unchanged.
+        apply_data = f"sync:apply:{total:.2f}:{currency}" + (f":{read_id}" if excluded else "")
+        rows.append([InlineKeyboardButton(f"✅ Sync anyway ({format_amount(total, currency)})", callback_data=apply_data)])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"\U0001F4DD Log missed {kind} ({format_amount(abs(delta), currency)})",
+                    callback_data=f"sync:{kind}:{abs(delta):.2f}:{currency}",
+                )
+            ]
+        )
+
+    if can_toggle:
+        text += "\n\nTap a card below to leave it out of the total (tap again to count it)."
+        toggles = [
+            InlineKeyboardButton(
+                f"{'🚫' if index in excluded else '✅'} {_card_name(index, amounts, labels, currency)}",
+                callback_data=f"sync:tog:{read_id}:{index}",
+            )
+            for index in range(len(amounts))
+        ]
+        rows.extend(toggles[i : i + 2] for i in range(0, len(toggles), 2))
+    return text, InlineKeyboardMarkup(rows) if rows else None
 
 
 async def build_sync_mismatch_response(image_data_url: str) -> tuple[str, InlineKeyboardMarkup | None]:
     """Cards-screenshot data URL -> the reply: either the "already in
-    sync" text (no buttons) or the mismatch text with the "sync anyway" /
-    "log missed expense or income" buttons. Shared by the live path
+    sync" text or the mismatch text with the "sync anyway" / "log missed
+    expense or income" buttons, plus a button per card to leave it out of
+    the total (see _render_sync_view). Shared by the live path
     (handle_sync_photo) and the retry-queue path (handlers/retry.py) so a
     delayed reply still asks instead of auto-applying. Raises LLMError only
     when it had to fall back to the LLM and that was unreachable -- a
@@ -224,50 +330,69 @@ async def build_sync_mismatch_response(image_data_url: str) -> tuple[str, Inline
     if not extracted.amounts:
         return "I read the screenshot but couldn't confidently total a balance from it.", None
 
-    total_amount = round(sum(extracted.amounts), 2)
     currency = extracted.currency.upper().strip() or settings.default_currency
-    breakdown = _render_breakdown(extracted, currency)
+    labels = [extracted.labels[i] if i < len(extracted.labels) else "" for i in range(len(extracted.amounts))]
 
     with session_scope() as session:
+        read = repository.create_sync_read(session, currency=currency, amounts=extracted.amounts, labels=labels)
+        read_id = read.id
         current = get_balances(session, account="balance").get(currency, 0.0)
-    delta = round(total_amount - current, 2)
 
-    if delta == 0:
-        return (
-            "✅ Already in sync — tracked balance matches your cards: "
-            f"{format_amount(total_amount, currency)}.\n\n"
-            f"Read from the screenshot:\n{breakdown}",
-            None,
-        )
+    return _render_sync_view(
+        read_id=read_id,
+        amounts=extracted.amounts,
+        labels=labels,
+        excluded=frozenset(),
+        currency=currency,
+        current=current,
+    )
 
-    missing = delta < 0  # tracked balance is higher than reality -> likely an unlogged expense
-    kind = "expense" if missing else "income"
-    text = (
-        "⚠️ Balance mismatch\n\n"
-        f"Read from the screenshot:\n{breakdown}\n\n"
-        f"Tracked: {format_amount(current, currency)}\n"
-        f"From your cards: {format_amount(total_amount, currency)}\n"
-        f"Difference: {format_amount(abs(delta), currency)} ({'missing' if missing else 'extra'})\n\n"
-        f"Sync anyway (an unexplained correction, not counted as income/spending), or log the "
-        f"difference as a missed {kind} instead?"
+
+SYNC_READ_EXPIRED_MESSAGE = "This sync is too old to change -- send /sync and a fresh screenshot."
+NOTHING_LEFT_TO_COUNT_MESSAGE = "At least one card has to be counted."
+
+
+@dataclass
+class SyncToggle:
+    """Outcome of tapping a card button: new ``text``/``markup`` to show,
+    or an ``alert`` to pop up instead (and leave the message alone)."""
+
+    text: str | None = None
+    markup: InlineKeyboardMarkup | None = None
+    alert: str | None = None
+
+
+def toggle_sync_card(read_id: int, index: int) -> SyncToggle:
+    """Flip whether card ``index`` of stored read ``read_id`` counts, and
+    re-render. The tracked balance is read fresh, so the comparison is
+    against what it is now rather than when the screenshot was sent."""
+    with session_scope() as session:
+        read = repository.get_sync_read(session, read_id)
+        if read is None or not 0 <= index < len(read.amounts):
+            return SyncToggle(alert=SYNC_READ_EXPIRED_MESSAGE)
+        updated = _toggle(frozenset(read.excluded), index, len(read.amounts))
+        if updated is None:
+            return SyncToggle(alert=NOTHING_LEFT_TO_COUNT_MESSAGE)
+        repository.set_sync_read_excluded(session, read_id, sorted(updated))
+        amounts, labels, currency = list(read.amounts), list(read.labels), read.currency
+        current = get_balances(session, account="balance").get(currency, 0.0)
+
+    text, markup = _render_sync_view(
+        read_id=read_id, amounts=amounts, labels=labels, excluded=updated, currency=currency, current=current
     )
-    markup = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    f"✅ Sync anyway ({format_amount(total_amount, currency)})",
-                    callback_data=f"sync:apply:{total_amount:.2f}:{currency}",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    f"\U0001F4DD Log missed {kind} ({format_amount(abs(delta), currency)})",
-                    callback_data=f"sync:{kind}:{abs(delta):.2f}:{currency}",
-                )
-            ],
-        ]
-    )
-    return text, markup
+    return SyncToggle(text=text, markup=markup)
+
+
+def _excluded_cards_description(read_id: int) -> str:
+    """"0760" / "0760, 9710" -- which cards a stored read left out, for the
+    correction's note and the confirmation. "" if none, or if the read has
+    since been pruned."""
+    with session_scope() as session:
+        read = repository.get_sync_read(session, read_id)
+        if read is None:
+            return ""
+        amounts, labels, currency, excluded = list(read.amounts), list(read.labels), read.currency, list(read.excluded)
+    return ", ".join(_card_name(i, amounts, labels, currency) for i in excluded if i < len(amounts))
 
 
 @restrict_to_owner
@@ -304,22 +429,45 @@ async def handle_sync_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     query = update.callback_query
     if query is None or query.data is None:
         return
+
+    # "sync:tog:{read_id}:{card_index}" -- a card button, not an action on
+    # an amount. Handled first: its last two fields aren't amount/currency.
+    parts = query.data.split(":")
+    if len(parts) == 4 and parts[1] == "tog":
+        result = toggle_sync_card(int(parts[2]), int(parts[3]))
+        if result.alert is not None:
+            await query.answer(result.alert, show_alert=True)
+            return
+        await query.answer()
+        try:
+            await query.edit_message_text(result.text, reply_markup=result.markup)
+        except BadRequest as exc:
+            # Two taps racing can render the identical message twice.
+            if "not modified" not in str(exc).lower():
+                raise
+        return
+
     await query.answer()
 
-    _, action, amount_str, currency = query.data.split(":")
+    # "sync:{action}:{amount}:{currency}", with a trailing ":{read_id}" on
+    # "apply" when cards were left out (see _render_sync_view).
+    action, amount_str, currency = parts[1], parts[2], parts[3]
+    read_id = int(parts[4]) if len(parts) > 4 else None
     amount = float(amount_str)
 
     if action == "apply":
+        left_out = _excluded_cards_description(read_id) if read_id is not None else ""
+        note = "Synced from cards screenshot" + (f" (not counting {left_out})" if left_out else "")
         with session_scope() as session:
-            delta = reconcile_balance(
-                session, total_amount=amount, currency=currency, account="balance", note="Synced from cards screenshot"
-            )
+            delta = reconcile_balance(session, total_amount=amount, currency=currency, account="balance", note=note)
+        excluded_line = f"\n(Not counting: {left_out})" if left_out else ""
         if delta == 0:
-            text = f"✅ Already in sync — tracked balance matches your cards: {format_amount(amount, currency)}."
+            text = f"✅ Already in sync — tracked balance matches your cards: {format_amount(amount, currency)}.{excluded_line}"
         else:
             verb = "Added" if delta > 0 else "Subtracted"
             text = (
-                f"\U0001F504 Synced with actual balance from your cards: {format_amount(amount, currency)}\n"
+                f"\U0001F504 Synced with actual balance from your cards: {format_amount(amount, currency)}"
+                f"{excluded_line}\n"
                 f"({verb} an adjustment of {format_amount(abs(delta), currency)})\n"
                 "(This is a correction, not counted as income or spending.)"
             )

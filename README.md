@@ -70,9 +70,12 @@ free text — instant, and no LLM involved.
   in Python, and compares against the tracked balance. It shows the
   per-card amounts it read (so a misread is visible) and asks whether to
   apply it as a correction or log the difference as a missed
-  expense/income — nothing is written until you tap a button. Reading is
-  done locally with no LLM call when `SYNC_CARD_LAST4` is configured and
-  every listed card is found; otherwise it falls back to a vision model.
+  expense/income — nothing is written until you tap a button. Every card
+  is also a button: tap one to leave it out of the total (say, a card
+  whose money you don't track as part of your balance) and the message
+  recalculates; tap again to count it. Reading is done locally with no LLM
+  call when `SYNC_CARD_LAST4` is configured and every listed card is found;
+  otherwise it falls back to a vision model.
 - **Lending & borrowing**: recorded as a plain expense/income rather than a
   separate ledger — "Gave Aziz 300,000, he'll pay me back" is an expense,
   "Aziz paid me back 300,000" / "Borrowed 200k from Vali" is income.

@@ -20,8 +20,13 @@ from expense_ai.database.models import (
     PendingMessage,
     PendingMissedTransaction,
     PendingSync,
+    SyncRead,
     Transfer,
 )
+
+# How long a stored /sync read stays tappable. Only bounds table growth --
+# the card buttons on an older message simply say it has expired.
+SYNC_READ_RETENTION_DAYS = 7
 
 
 def add_expense(
@@ -301,6 +306,33 @@ def pop_pending_sync(session: Session, *, chat_id: int, max_age_seconds: int) ->
         return False
     newest = max(item.created_at for item in pending)
     return (dt.datetime.now() - newest).total_seconds() <= max_age_seconds
+
+
+def create_sync_read(session: Session, *, currency: str, amounts: list[float], labels: list[str]) -> SyncRead:
+    """Store one screenshot's per-card balances (nothing excluded yet) and
+    prune reads older than SYNC_READ_RETENTION_DAYS."""
+    cutoff = dt.datetime.now() - dt.timedelta(days=SYNC_READ_RETENTION_DAYS)
+    for stale in session.scalars(select(SyncRead).where(SyncRead.created_at < cutoff)).all():
+        session.delete(stale)
+    read = SyncRead(currency=currency, amounts=list(amounts), labels=list(labels), excluded=[])
+    session.add(read)
+    session.flush()
+    return read
+
+
+def get_sync_read(session: Session, read_id: int) -> SyncRead | None:
+    return session.get(SyncRead, read_id)
+
+
+def set_sync_read_excluded(session: Session, read_id: int, excluded: list[int]) -> SyncRead | None:
+    """Replace (not mutate in place -- SQLAlchemy wouldn't see an in-place
+    change to a JSON list) which card indices are left out."""
+    read = session.get(SyncRead, read_id)
+    if read is None:
+        return None
+    read.excluded = sorted(set(excluded))
+    session.flush()
+    return read
 
 
 class PendingMissed(NamedTuple):

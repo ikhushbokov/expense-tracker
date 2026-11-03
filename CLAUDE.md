@@ -127,6 +127,27 @@ corrupted balance. The reply also itemizes each card's amount rather than
 only the total, which is what makes a misread catchable by the user before
 they tap a button — don't collapse that back to a single figure.
 
+**Leaving a card out of the total.** Each card is a button under the sync
+message; tapping it re-renders the whole message with that card not
+counted (`balance_sync.toggle_sync_card` → `_render_sync_view`). Three
+things are load-bearing:
+
+- The read is stored (`SyncRead`) and the button carries only
+  `sync:tog:{read_id}:{card_index}`, because four amounts don't fit in
+  Telegram's 64-byte `callback_data`. Every render — the first reply and
+  every tap — goes through `_render_sync_view`, which regenerates the
+  apply/log buttons' amounts, so the buttons on screen can never disagree
+  with the total shown above them. Don't build a sync message any other
+  way.
+- Exclusion happens *after* `verify_read`, never inside it: the
+  every-card-found guard must keep seeing the whole screenshot, or a
+  dropped card line would look like a deliberate exclusion.
+- Excluding every card is refused (it would "sync" the balance to zero),
+  and a correction applied with cards left out records which ones in its
+  `Transfer.note` — otherwise a standing gap between the cards and the
+  tracked balance is unexplainable weeks later. The selection is per sync
+  and is not remembered for the next one.
+
 There used to be a free-text `query` intent (read-only "how much did I
 spend"/"what's my balance" questions) and a receipt-photo OCR → LLM
 classification flow (`ocr.py`, `Receipt` model). Both were removed: the

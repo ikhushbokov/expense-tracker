@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import DateTime, Float, Integer, String
+from sqlalchemy import JSON, DateTime, Float, Integer, String
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -124,6 +124,33 @@ class PendingSync(Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<PendingSync id={self.id} chat_id={self.chat_id}>"
+
+
+class SyncRead(Base):
+    """One /sync screenshot's per-card balances plus which cards the user
+    has chosen to leave out of the total (handlers/balance_sync.py).
+
+    Exists because tapping a card button re-renders the sync message with a
+    recomputed total, and Telegram's 64-byte callback_data can't carry four
+    amounts -- so the read is stored here and the button only carries this
+    row's id and a card index. Persisted rather than held in memory so a
+    message stays tappable across a bot restart, the same reasoning as
+    PendingSync. ``excluded`` holds indices into ``amounts``; ``labels`` is
+    parallel to ``amounts`` ("" where the card number isn't known)."""
+
+    __tablename__ = "sync_reads"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime, default=lambda: dt.datetime.now(), index=True
+    )
+    currency: Mapped[str] = mapped_column(String(8), nullable=False)
+    amounts: Mapped[list] = mapped_column(JSON, nullable=False)
+    labels: Mapped[list] = mapped_column(JSON, nullable=False)
+    excluded: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<SyncRead id={self.id} cards={len(self.amounts)} excluded={self.excluded}>"
 
 
 class PendingMissedTransaction(Base):
