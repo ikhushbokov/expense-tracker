@@ -15,7 +15,11 @@ run_ocr_lines() and only runs in the OCR subprocess.
 
 from __future__ import annotations
 
-from expense_ai.card_ocr import parse_ocr_lines, verify_read
+import asyncio
+
+import pytest
+
+from expense_ai.card_ocr import UnreadableScreenshot, extract_card_read, parse_ocr_lines, read_problem, verify_read
 
 EXPECTED_CARDS = frozenset({"1111", "2222", "3333", "4444"})
 
@@ -122,7 +126,7 @@ def test_abstains_when_a_card_line_was_dropped():
 
 def test_abstains_when_an_extra_balance_appears():
     """An unattributable extra amount (a deposit, or a new card not in the
-    configured list) means the total can't be trusted -- defer to the LLM."""
+    configured list) means the total can't be trusted."""
     with_deposit = [*SCREENSHOT_1, "500000.00sum", "1234·SomeDeposit"]
     assert verify_read(parse_ocr_lines(with_deposit), EXPECTED_CARDS) is False
 
@@ -181,10 +185,73 @@ def test_amount_is_ignored_when_the_line_holds_more_than_the_amount():
     assert parse_ocr_lines(["total 1034226,06 sum today"]).amounts == []
 
 
+# Verbatim card section of another real /sync that failed in production, card
+# digits swapped for placeholders: the separator on the third card came back
+# as two characters ("·.").
+DOUBLE_SEPARATOR_SCREENSHOT = [
+    "125864,36 sum",
+    "VISA",
+    "1111·UzumCard",
+    "Open a flexible deposit",
+    "Withdraw atany time",
+    "16 359,99 sum",
+    "2222·Agrobank",
+    "349 821,58 sum",
+    "3333·.Aloqabank",
+    "2 904954,06 sum",
+    "4444.Kapitalbank",
+    "All products",
+]
+
+
+def test_reads_a_card_whose_separator_came_back_doubled():
+    """Regression: "3333·.Aloqabank" was not recognised as a card line, so
+    verify_read saw a missing card and refused every such /sync."""
+    read = parse_ocr_lines(DOUBLE_SEPARATOR_SCREENSHOT)
+    assert read.items == [
+        ("1111", 125864.36),
+        ("2222", 16359.99),
+        ("3333", 349821.58),
+        ("4444", 2904954.06),
+    ]
+    assert read.total == 3_396_999.99
+    assert verify_read(read, EXPECTED_CARDS) is True
+
+
 def test_abstains_when_the_decimal_separator_is_missing():
     """A dropped separator would read 1034226.06 as 103422606 -- 100x too
-    large. Requiring two decimals means that becomes an abstain (and an
-    LLM call) instead of a corrupted balance."""
+    large. Requiring a separator means that read is refused instead of
+    corrupting the balance."""
     read = parse_ocr_lines(["103422606sum", "4444·Kapitalbank"])
     assert read.amounts == []
     assert verify_read(read, EXPECTED_CARDS) is False
+
+
+def test_refusal_reason_names_the_missing_card():
+    lines = [line for line in SCREENSHOT_1 if line not in ("323468.58sum", "3333.Aloqabank")]
+    assert "3333" in read_problem(parse_ocr_lines(lines), EXPECTED_CARDS)
+
+
+def test_refusal_reason_for_an_extra_balance_mentions_the_setting():
+    with_deposit = [*SCREENSHOT_1, "500000.00sum", "1234·SomeDeposit"]
+    assert "SYNC_CARD_LAST4" in read_problem(parse_ocr_lines(with_deposit), EXPECTED_CARDS)
+
+
+def test_a_good_read_has_no_refusal_reason():
+    assert read_problem(parse_ocr_lines(SCREENSHOT_1), EXPECTED_CARDS) is None
+
+
+def test_reading_without_configured_cards_says_how_to_set_it_up():
+    with pytest.raises(UnreadableScreenshot, match="SYNC_CARD_LAST4"):
+        asyncio.run(extract_card_read(b"img", frozenset()))
+
+
+def test_a_failing_ocr_process_is_refused_with_a_reason(monkeypatch):
+    from expense_ai import card_ocr
+
+    async def broken(_path):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(card_ocr, "_run_worker", broken)
+    with pytest.raises(UnreadableScreenshot, match="failed to run"):
+        asyncio.run(extract_card_read(b"img", EXPECTED_CARDS))

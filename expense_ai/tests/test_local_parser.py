@@ -1,13 +1,4 @@
-"""Tests for the local-first parsers (expense_ai.local_parser).
-
-Per CLAUDE.md's settings-singleton gotcha, local_parser_enabled isn't one
-of the fields conftest.py's isolated_db fixture patches on the shared
-original settings instance -- so rather than fight import-order ambiguity
-about *which* settings object local_parser.py ended up bound to, these
-tests monkeypatch the attribute directly on local_parser's own bound
-`settings` reference (`local_parser.settings`), which is always the right
-object regardless of when the module was first imported.
-"""
+"""Tests for the message parser (expense_ai.local_parser)."""
 
 from __future__ import annotations
 
@@ -15,11 +6,6 @@ import pytest
 
 from expense_ai import local_parser
 from expense_ai.database import repository, session_scope
-
-
-@pytest.fixture(autouse=True)
-def _enable_local_parser(monkeypatch):
-    monkeypatch.setattr(local_parser.settings, "local_parser_enabled", True)
 
 
 def _seed_history():
@@ -38,13 +24,6 @@ def _seed_history():
 
 
 # --- expense ----------------------------------------------------------
-
-
-def test_disabled_by_default_returns_none(monkeypatch):
-    monkeypatch.setattr(local_parser.settings, "local_parser_enabled", False)
-    _seed_history()
-    with session_scope() as s:
-        assert local_parser.try_parse_locally(s, "45000 taxi") is None
 
 
 def test_plain_expense_resolves_amount_and_category():
@@ -128,7 +107,7 @@ def test_abstains_with_multiple_amounts():
 
 
 def test_unresolvable_category_logs_as_other_unconfirmed():
-    """No LLM fallback for an unresolvable category anymore -- log it now
+    """An unresolvable category doesn't block logging -- log it now
     as "Other" and let dispatch.py attach a one-tap recategorize prompt
     instead of abstaining."""
     _seed_history()
@@ -404,7 +383,7 @@ def test_loan_repayment_keeps_the_users_wording_as_the_description():
 )
 def test_repayment_with_unclear_direction_abstains(text):
     """A wrong guess flips the sign of a balance change, so anything where
-    the words don't settle who is paying whom goes to the LLM instead."""
+    the words don't settle who is paying whom records nothing instead."""
     with session_scope() as s:
         assert local_parser.try_parse_locally(s, text) is None
 
@@ -464,7 +443,7 @@ def test_undo_abstains_without_last_or_previous():
 
 def test_undo_abstains_when_amount_mentioned():
     """A specific amount could mean disambiguating among several matching
-    entries -- that needs the LLM, not a blind "the last one". (Must
+    entries -- abstain rather than blindly take "the last one". (Must
     include "last" too, or this abstains via the blocklist for an
     unrelated reason and wouldn't actually exercise the digit guard.)"""
     with session_scope() as s:

@@ -67,5 +67,5 @@ async def send_monthly_reconciliation_prompt(context: ContextTypes.DEFAULT_TYPE)
         lines.append("Savings: " + ", ".join(format_amount(v, c) for c, v in savings.items()))
     if not balance and not savings:
         lines.append("(nothing recorded yet)")
-    lines.append("\nStill accurate? If not, just tell me your real numbers and I'll adjust.")
+    lines.append("\nStill accurate? If not, send /sync with a screenshot of your cards to correct the balance.")
     await _send_to_owner(context, "\n".join(lines))

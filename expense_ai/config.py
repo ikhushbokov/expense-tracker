@@ -1,6 +1,6 @@
 """Centralized, typed configuration loaded from environment variables / .env.
 
-Every tunable value (Telegram token, LLM endpoint, database path, ...)
+Every tunable value (Telegram token, database path, timezone, ...)
 lives here so the rest of the codebase never hardcodes secrets or paths.
 Import the module-level ``settings`` instance anywhere configuration is
 needed.
@@ -30,38 +30,13 @@ class Settings(BaseSettings):
     telegram_bot_token: str = Field(..., alias="TELEGRAM_BOT_TOKEN")
     telegram_allowed_user_id: int | None = Field(default=None, alias="TELEGRAM_ALLOWED_USER_ID")
 
-    # --- LLM ------------------------------------------------------------
-    llm_base_url: str = Field(default="https://api.openai.com/v1", alias="LLM_BASE_URL")
-    llm_api_key: str = Field(default="", alias="LLM_API_KEY")
-    llm_model: str = Field(default="gpt-4o-mini", alias="LLM_MODEL")
-    llm_timeout_seconds: float = Field(default=30.0, alias="LLM_TIMEOUT_SECONDS")
-    llm_max_retries: int = Field(default=2, alias="LLM_MAX_RETRIES")
-    # Only meaningful for reasoning models (e.g. o-series, gpt-5.x). Left empty
-    # to omit the parameter entirely for providers/models that don't support it.
-    llm_reasoning_effort: str = Field(default="", alias="LLM_REASONING_EFFORT")
-    # Optional second provider tried only if the primary exhausts its own
-    # retries (see llm.py). Unset (default) means no fallback -- pure no-op,
-    # same behavior as before this existed. llm_model_fallback defaults to
-    # llm_model if left empty but a fallback URL is set.
-    llm_base_url_fallback: str = Field(default="", alias="LLM_BASE_URL_FALLBACK")
-    llm_api_key_fallback: str = Field(default="", alias="LLM_API_KEY_FALLBACK")
-    llm_model_fallback: str = Field(default="", alias="LLM_MODEL_FALLBACK")
-    # How often (seconds) to retry messages queued while the LLM was down.
-    retry_queue_interval_seconds: float = Field(default=60.0, alias="RETRY_QUEUE_INTERVAL_SECONDS")
-    # Try expense_ai.local_parser first for plain-language expense messages
-    # (regex amount + history-derived category, no LLM call) before falling
-    # back to the LLM. Off by default -- see local_parser.py's docstring for
-    # why, and flip on to A/B it once you're comfortable with its behavior.
-    local_parser_enabled: bool = Field(default=False, alias="LOCAL_PARSER_ENABLED")
-
     # --- /sync screenshot OCR (card_ocr.py) -------------------------------
     # Comma-separated last-4 digits of every card that shows a balance in
     # your banking app's list, e.g. "1111,2222,3333,4444". This is the
-    # correctness guard for the local (no-LLM) OCR path: a read is only
-    # trusted when EVERY one of these cards was found in the screenshot and
-    # the amount count matches, which is what catches the dangerous failure
-    # (a whole card line silently missed, undercounting the total). Leave
-    # empty to disable local OCR entirely and always use the vision LLM.
+    # correctness guard for reading screenshots: a read is only trusted when
+    # EVERY one of these cards was found and the amount count matches, which
+    # is what catches the dangerous failure (a whole card line silently
+    # missed, undercounting the total). /sync needs this set.
     sync_card_last4: str = Field(default="", alias="SYNC_CARD_LAST4")
 
     @property

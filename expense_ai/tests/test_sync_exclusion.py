@@ -100,8 +100,7 @@ def test_toggle_buttons_are_two_to_a_row():
 
 
 def test_cards_without_a_known_number_are_named_by_their_amount():
-    """The LLM path doesn't report card numbers; an amount still identifies
-    the card next to the breakdown."""
+    """An amount still identifies the card next to the breakdown."""
     _, markup = _render(labels=["", "", "", ""])
     assert _texts(markup)[-4:][0] == "✅ 29,176.32 UZS"
 
@@ -169,11 +168,11 @@ def test_old_sync_reads_are_pruned_when_a_new_one_is_stored():
 # --- end to end: reply -> tap -> apply -------------------------------------
 
 
-_IMAGE = balance_sync._to_data_url(b"fake screenshot bytes")
+_IMAGE = b"fake screenshot bytes"
 
 
-def _fake_local_read(monkeypatch):
-    read = CardRead(items=list(zip(LABELS, AMOUNTS)), cards=frozenset(LABELS))
+def _fake_local_read(monkeypatch, labels=LABELS):
+    read = CardRead(items=list(zip(labels, AMOUNTS)), cards=frozenset(LABELS))
 
     async def fake_extract(_image_bytes, _expected):
         return read
@@ -243,15 +242,10 @@ def test_tapping_an_expired_or_bogus_read_alerts_instead_of_crashing():
     assert balance_sync.toggle_sync_card(read_id, 9).alert == balance_sync.SYNC_READ_EXPIRED_MESSAGE
 
 
-def test_llm_read_has_toggles_named_by_amount(monkeypatch):
-    class _LLM:
-        async def complete_json(self, **_kwargs):
-            return {"amounts": AMOUNTS, "currency": "UZS"}
-
-    monkeypatch.setattr(balance_sync, "llm_client", _LLM())
+def test_read_without_card_labels_names_toggles_by_amount(monkeypatch):
+    _fake_local_read(monkeypatch, labels=[None] * 4)
     _, markup = asyncio.run(balance_sync.build_sync_mismatch_response(_IMAGE))
-    names = _texts(markup)[-4:]
-    assert names[2] == "✅ 1,947,705.58 UZS"
+    assert _texts(markup)[-4:][2] == "✅ 1,947,705.58 UZS"
 
 
 class _FakeQuery:

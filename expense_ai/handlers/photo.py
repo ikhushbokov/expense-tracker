@@ -6,10 +6,8 @@ armed a "the next photo is the screenshot" marker for this chat
 (pop_pending_sync(), consumed here either way so a later, unrelated photo
 doesn't get mistaken for one).
 
-Receipt OCR used to live here too (OCR -> LLM classification -> stored
-expense) but was removed: unused in practice, since expenses are always
-typed directly instead. Any photo that isn't a sync screenshot just gets
-pointed back to typing the expense.
+There is no receipt reading: expenses are typed. Any photo that isn't a
+sync screenshot just gets pointed back to typing the expense.
 """
 
 from __future__ import annotations

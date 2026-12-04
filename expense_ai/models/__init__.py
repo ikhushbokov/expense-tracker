@@ -1,33 +1,21 @@
-"""Pydantic schemas for structured LLM intents (see schemas.py)."""
+"""Pydantic schemas for parsed messages (see schemas.py)."""
 
 from expense_ai.models.schemas import (
     CATEGORIES,
-    INTENT_MODELS,
     AnyIntent,
     ChartIntent,
     DeleteIntent,
-    EditIntent,
     ExpenseIntent,
     ExportIntent,
     IncomeIntent,
-    SearchIntent,
-    SetBalanceIntent,
-    TransferIntent,
-    UnknownIntent,
 )
 
 __all__ = [
     "CATEGORIES",
-    "INTENT_MODELS",
     "AnyIntent",
     "ChartIntent",
     "DeleteIntent",
-    "EditIntent",
     "ExpenseIntent",
     "ExportIntent",
     "IncomeIntent",
-    "SearchIntent",
-    "SetBalanceIntent",
-    "TransferIntent",
-    "UnknownIntent",
 ]

@@ -37,7 +37,6 @@ from expense_ai.handlers.dispatch import handle_recategorize_callback
 from expense_ai.handlers.history import handle_history_callback
 from expense_ai.handlers.income import handle_income_callback
 from expense_ai.handlers.photo import handle_photo
-from expense_ai.handlers.retry import retry_pending_messages
 from expense_ai.handlers.scheduled import send_daily_summary, send_month_end_summary, send_monthly_reconciliation_prompt
 from expense_ai.handlers.summary import (
     handle_category_back_callback,
@@ -95,13 +94,6 @@ def build_application() -> Application:
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     application.add_error_handler(handle_error)
-
-    application.job_queue.run_repeating(
-        retry_pending_messages,
-        interval=settings.retry_queue_interval_seconds,
-        first=10,
-        name="retry_pending_messages",
-    )
 
     tzinfo = ZoneInfo(settings.timezone)
     application.job_queue.run_daily(

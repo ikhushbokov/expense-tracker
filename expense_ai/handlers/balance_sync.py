@@ -1,35 +1,17 @@
 """Reconciles the tracked balance against a cards/accounts screenshot.
 
-Triggered by a photo captioned "sync" (see is_sync_photo(), and
-handlers/photo.py:handle_photo which routes to handle_sync_photo() when it
-matches). The screenshot is read in two stages: card_ocr.py's local,
-no-LLM OCR is tried first, and only if it abstains does the image go to
-the LLM as vision input (base64 data URL, see _extract_card_amounts).
+Triggered by /sync followed by a photo, or by a photo captioned "sync" (see
+is_sync_photo(), and handlers/photo.py:handle_photo which routes here). The
+screenshot is read on this machine by card_ocr.py -- see that module for
+the engine choice, the subprocess design and the guards a read must pass.
+There is no fallback reader: a screenshot that can't be verified gets a
+reply saying why, and nothing is written.
 
-Local OCR is deliberately NOT Tesseract, which measurably mis-read this
-exact bot's own incident screenshot (a digit: "29,768.32" -> "29,768.52";
-a bank name: "Aloqabank" -> "Alogabar", which is where the infamous
-"Alogabar" phantom expense came from) and kept doing so in every
-configuration tried later. card_ocr.py uses RapidOCR's PP-OCRv4 models
-instead, which read all 12 amounts and all 4 card numbers exactly across
-three real screenshots -- see that module's docstring for the measurements
-and for why it runs in a short-lived subprocess. It only ever returns a
-read that passes its own strict guards, so a screenshot it isn't sure
-about still reaches the LLM rather than being guessed at.
-
-Either way the extraction step only ever LISTS the individual balances --
-explicitly never sums them (see _extract_card_amounts's prompt); Python
-does the addition. Summing several numbers is exactly the kind of
-arithmetic an LLM has gotten wrong on this bot twice in production, and
-listing is a strictly easier, more mechanical task than adding. For the
-same reason this is its own narrow extraction call rather than going
-through parser.py's general set_balance intent, which asks the LLM for one
-pre-summed total_amount.
-
-The mismatch message itemizes every balance that was read (per card where
-known, see _render_breakdown) rather than only showing the total: a single
-misread digit is invisible in a summed figure, and this is the step where
-the user can still catch it before anything is applied.
+The reader only ever LISTS the individual balances; Python does the
+addition. The reply itemizes every balance that was read (per card, see
+_render_breakdown) rather than only showing the total: a single misread
+digit is invisible in a summed figure, and this is the step where the user
+can still catch it before anything is applied.
 
 Cards can be left out of the total: each card is a button under the
 message, and tapping it re-renders the whole message (breakdown, total,
@@ -50,140 +32,38 @@ real transaction behind it) or (b) a transaction the user forgot to log
 (cashed out and spent it, forgot to log income). Those need different
 treatment -- (a) as a Transfer correction that never shows up as income
 or spending, (b) as a real dated Expense/Income so it shows up in
-category totals and monthly summaries. So handle_sync_photo asks via two
-buttons instead of guessing; the callback data carries the amount/currency
+category totals and monthly summaries. So the reply asks via two buttons
+instead of guessing; the callback data carries the amount/currency
 directly, so nothing is written to the DB until the user actually taps
 one. Tapping "log missed expense/income" still doesn't write immediately
 either -- it arms a PendingMissedTransaction marker and asks what it was
 for; handlers/text.py:handle_text checks for that marker before its
 normal flow and, if present, treats the reply as the description (see
-handle_missed_transaction_description below) rather than re-parsing it
-as a brand new message.
-
-If the LLM is unreachable when the screenshot is first processed, the
-image gets queued as a data URL (kind="balance_sync", see repository.py)
-same as any other message -- but handlers/retry.py must NOT replay it
-through the generic build_response() path, since that would run
-set_balance through dispatch.py's unconditional reconcile_balance() and
-apply whatever the LLM says with no chance to confirm (this happened once
-in production with a wrong LLM-computed total). build_sync_mismatch_response()
-below is the shared "image -> extract -> compute mismatch -> (text,
-markup)" step both handle_sync_photo and retry.py call, so the confirm
-buttons show up either way -- only *how* the result gets sent differs
-(message.reply_text vs. bot.send_message on a delay).
+handle_missed_transaction_description below).
 """
 
 from __future__ import annotations
 
-import base64
 import logging
 from dataclasses import dataclass
 
-from pydantic import BaseModel
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from expense_ai.card_ocr import extract_card_read
+from expense_ai.card_ocr import UnreadableScreenshot, extract_card_read
 from expense_ai.config import settings
 from expense_ai.database import repository, session_scope
-from expense_ai.finance import coerce_category, format_amount, get_balances, reconcile_balance
+from expense_ai.finance import coerce_category, format_amount, get_balances, known_categories, reconcile_balance
 from expense_ai.handlers.common import restrict_to_owner
-from expense_ai.handlers.text import UNREACHABLE_MESSAGE
-from expense_ai.llm import LLMError, llm_client
+from expense_ai.handlers.dispatch import category_keyboard
 from expense_ai.local_parser import categorize_description
-from expense_ai.parser import parse_message
 
 logger = logging.getLogger(__name__)
 
-_AMOUNT_EXTRACTION_SYSTEM_PROMPT = """\
-You extract account balances from a screenshot of a banking app's list of
-cards/accounts. List EVERY individual account/card balance shown, each as
-its own number -- do NOT add them together, a later step handles the sum.
-Amounts are in Uzbek so'm/UZS unless another currency is clearly stated.
-Respond with JSON only: {"amounts": [<number>, <number>, ...], "currency": "<ISO code>"}.
-If you can't find any balances, return {"amounts": [], "currency": "UZS"}.
-"""
-
-
-class _CardAmounts(BaseModel):
-    amounts: list[float] = []
-    currency: str = "UZS"
-    # Per-amount card last-4 when known (local OCR reads them; the LLM path
-    # isn't asked for them). Presentation only -- used to make the itemized
-    # breakdown checkable, never for any financial decision. Empty string
-    # means "no label for this amount".
-    labels: list[str] = []
-    # "local" (card_ocr.py) or "llm" -- surfaced in the reply so it's
-    # obvious which path ran.
-    source: str = "llm"
-
-
-# Strict JSON Schema for _CardAmounts, used as this call's response_schema
-# (see llm.py's complete_json). Worth building for this one narrow,
-# single-shape extraction -- unlike parser.py's general 16-intent
-# classifier, where the same effort across every intent shape isn't
-# justified by anything actually seen failing in production.
-_CARD_AMOUNTS_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "amounts": {"type": "array", "items": {"type": "number"}},
-        "currency": {"type": "string"},
-    },
-    "required": ["amounts", "currency"],
-    "additionalProperties": False,
-}
-
-
-def _to_data_url(image_bytes: bytes, mime_type: str = "image/jpeg") -> str:
-    return f"data:{mime_type};base64,{base64.b64encode(image_bytes).decode()}"
-
-
-def _from_data_url(image_data_url: str) -> bytes | None:
-    """Raw bytes back out of a data URL, or None if it isn't one. Needed
-    because build_sync_mismatch_response takes a data URL (that's what the
-    LLM call wants, and what the retry queue stores) while local OCR needs
-    the actual image."""
-    _, _, encoded = image_data_url.partition("base64,")
-    if not encoded:
-        return None
-    try:
-        return base64.b64decode(encoded, validate=True)
-    except Exception:  # noqa: BLE001 -- caller just falls back to the LLM
-        return None
-
-
-async def _extract_card_amounts(image_data_url: str) -> _CardAmounts:
-    """List each balance shown in the screenshot -- deliberately does not
-    ask the LLM to sum them; build_sync_mismatch_response does the
-    addition in Python."""
-    raw = await llm_client.complete_json(
-        system_prompt=_AMOUNT_EXTRACTION_SYSTEM_PROMPT,
-        user_prompt="Extract the account balances from this screenshot.",
-        image_data_url=image_data_url,
-        response_schema=_CARD_AMOUNTS_SCHEMA,
-    )
-    return _CardAmounts.model_validate(raw)
-
-
-async def _read_balances(image_data_url: str) -> _CardAmounts:
-    """Local OCR if it's confident, the vision LLM otherwise.
-
-    Only the LLM path can raise LLMError -- a successful local read means
-    /sync keeps working through a provider outage, and costs nothing.
-    """
-    image_bytes = _from_data_url(image_data_url)
-    if image_bytes is not None:
-        read = await extract_card_read(image_bytes, settings.sync_card_last4_set)
-        if read is not None:
-            logger.info("Read %d card balances locally, no LLM call", len(read.items))
-            return _CardAmounts(
-                amounts=read.amounts,
-                currency="UZS",  # implied by the "sum" suffix the OCR anchors on
-                labels=[label or "" for label, _amount in read.items],
-                source="local",
-            )
-    return await _extract_card_amounts(image_data_url)
+# Every balance in the screenshot carries the "sum" suffix the reader
+# anchors on, i.e. Uzbek so'm.
+SYNC_CURRENCY = "UZS"
 
 # How long a pending marker (the next photo after /sync, or the next text
 # reply describing a missed expense/income) stays valid before being
@@ -217,8 +97,8 @@ async def handle_sync_command(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 def _card_name(index: int, amounts: list[float], labels: list[str], currency: str) -> str:
     """How a card is referred to in buttons and notes: its last-4 when the
-    read knew it, else its amount (the LLM path doesn't report card
-    numbers, and an amount is still unambiguous next to the breakdown)."""
+    read could pair one with the amount, else the amount itself, which is
+    still unambiguous next to the breakdown."""
     label = labels[index] if index < len(labels) else ""
     return label or format_amount(amounts[index], currency)
 
@@ -316,34 +196,37 @@ def _render_sync_view(
     return text, InlineKeyboardMarkup(rows) if rows else None
 
 
-async def build_sync_mismatch_response(image_data_url: str) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Cards-screenshot data URL -> the reply: either the "already in
-    sync" text or the mismatch text with the "sync anyway" / "log missed
-    expense or income" buttons, plus a button per card to leave it out of
-    the total (see _render_sync_view). Shared by the live path
-    (handle_sync_photo) and the retry-queue path (handlers/retry.py) so a
-    delayed reply still asks instead of auto-applying. Raises LLMError only
-    when it had to fall back to the LLM and that was unreachable -- a
-    confident local read never gets that far (see _read_balances)."""
-    extracted = await _read_balances(image_data_url)
+UNREADABLE_SCREENSHOT_MESSAGE = (
+    "⚠️ I couldn't read that screenshot reliably, so nothing was changed.\n\n"
+    "{reason}\n\n"
+    "Send /sync and a fresh, uncropped screenshot of your card list to try again."
+)
 
-    if not extracted.amounts:
-        return "I read the screenshot but couldn't confidently total a balance from it.", None
 
-    currency = extracted.currency.upper().strip() or settings.default_currency
-    labels = [extracted.labels[i] if i < len(extracted.labels) else "" for i in range(len(extracted.amounts))]
+async def build_sync_mismatch_response(image_bytes: bytes) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Cards screenshot -> the reply: the "already in sync" text or the
+    mismatch text with the "sync anyway" / "log missed expense or income"
+    buttons, plus a button per card to leave it out of the total (see
+    _render_sync_view). A screenshot that can't be verified yields the
+    reason and no buttons, and nothing is stored."""
+    try:
+        read = await extract_card_read(image_bytes, settings.sync_card_last4_set)
+    except UnreadableScreenshot as exc:
+        return UNREADABLE_SCREENSHOT_MESSAGE.format(reason=exc), None
 
+    amounts = read.amounts
+    labels = [label or "" for label, _amount in read.items]
     with session_scope() as session:
-        read = repository.create_sync_read(session, currency=currency, amounts=extracted.amounts, labels=labels)
-        read_id = read.id
-        current = get_balances(session, account="balance").get(currency, 0.0)
+        stored = repository.create_sync_read(session, currency=SYNC_CURRENCY, amounts=amounts, labels=labels)
+        read_id = stored.id
+        current = get_balances(session, account="balance").get(SYNC_CURRENCY, 0.0)
 
     return _render_sync_view(
         read_id=read_id,
-        amounts=extracted.amounts,
+        amounts=amounts,
         labels=labels,
         excluded=frozenset(),
-        currency=currency,
+        currency=SYNC_CURRENCY,
         current=current,
     )
 
@@ -401,26 +284,13 @@ async def handle_sync_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if message is None or not message.photo:
         return
 
-    await context.bot.send_chat_action(chat_id=message.chat_id, action="typing")
+    placeholder = await message.reply_text("⏳ Reading your screenshot...")
 
     photo = message.photo[-1]  # highest resolution
     file = await photo.get_file()
-    image_data_url = _to_data_url(bytes(await file.download_as_bytearray()))
+    image_bytes = bytes(await file.download_as_bytearray())
 
-    # See handlers/text.py for why this is a persistent placeholder rather
-    # than just the "typing..." action: this call can take up to ~90s
-    # during a provider outage, well past when "typing..." disappears.
-    placeholder = await message.reply_text("⏳ Reading your screenshot...")
-
-    try:
-        text, markup = await build_sync_mismatch_response(image_data_url)
-    except LLMError as exc:
-        logger.warning("LLM unreachable, queuing balance-sync image: %s", exc)
-        with session_scope() as session:
-            repository.enqueue_pending_message(session, chat_id=message.chat_id, text=image_data_url, kind="balance_sync")
-        await placeholder.edit_text(UNREACHABLE_MESSAGE)
-        return
-
+    text, markup = await build_sync_mismatch_response(image_bytes)
     await placeholder.edit_text(text, reply_markup=markup)
 
 
@@ -485,51 +355,36 @@ async def handle_sync_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 async def handle_missed_transaction_description(message: Message, kind: str, amount: float, currency: str, description: str) -> None:
     """Consumes the user's reply to "What was this ... for?" (see the
     "expense"/"income" branch of handle_sync_callback above) and logs the
-    amount decided at sync time -- never re-derived from this reply --
-    with a category best-effort guessed from the description: local_parser
-    first (free, and still works when the LLM provider is down), then the
-    same LLM path as a normal typed expense, then "Other" if both fail.
-    When the local parser places it, the user's own wording is kept as the
-    description and the LLM isn't called at all."""
-    category = "Other"
-    final_description = description
-    local_category = None
-    if kind == "expense":
-        with session_scope() as session:
-            local_category = categorize_description(session, description)
-
-    if local_category is not None:
-        category = local_category
-    else:
-        try:
-            intent = await parse_message(f"Log a {kind} of exactly {amount} {currency} for: {description}")
-            if kind == "expense" and intent.type == "expense":
-                category = intent.category
-                final_description = intent.description or description
-            elif kind == "income" and intent.type == "income":
-                final_description = intent.description or description
-        except LLMError as exc:
-            logger.warning("LLM unreachable while categorizing missed %s, falling back to 'Other': %s", kind, exc)
-
+    amount decided at sync time -- never re-derived from this reply -- with
+    the reply as its description. An expense gets the category the local
+    parser can place it in, else "Other" with the one-tap category buttons."""
+    category, confirmed = "Other", True
     with session_scope() as session:
         if kind == "expense":
-            category = coerce_category(session, category)
-            repository.add_expense(
-                session, amount=amount, currency=currency, category=category, description=final_description
-            )
+            placed = categorize_description(session, description)
+            confirmed = placed is not None
+            category = coerce_category(session, placed or "Other")
+            expense_id = repository.add_expense(
+                session, amount=amount, currency=currency, category=category, description=description
+            ).id
         else:
-            repository.add_income(session, amount=amount, currency=currency, description=final_description)
+            repository.add_income(session, amount=amount, currency=currency, description=description)
         session.flush()
         balance = get_balances(session, account="balance").get(currency, 0.0)
+        categories = known_categories(session) if not confirmed else []
 
+    markup = None
     if kind == "expense":
         text = (
-            f"\U0001F4DD Logged missed expense: {format_amount(amount, currency)} ({category}) — {final_description}\n\n"
+            f"\U0001F4DD Logged missed expense: {format_amount(amount, currency)} ({category}) — {description}\n\n"
             f"Current balance: {format_amount(balance, currency)}"
         )
+        if not confirmed:
+            text += "\n\nNot sure about the category — tap to fix it:"
+            markup = category_keyboard(expense_id, categories)
     else:
         text = (
-            f"\U0001F4B0 Logged missed income: {format_amount(amount, currency)} — {final_description}\n\n"
+            f"\U0001F4B0 Logged missed income: {format_amount(amount, currency)} — {description}\n\n"
             f"Current balance: {format_amount(balance, currency)}"
         )
-    await message.reply_text(text)
+    await message.reply_text(text, reply_markup=markup)

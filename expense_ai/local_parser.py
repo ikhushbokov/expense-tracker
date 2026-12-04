@@ -1,44 +1,35 @@
-"""Cheap, deterministic local parsers tried before the LLM for a handful of
-common, unambiguous message shapes: a plain expense ("45k taxi"), income
-("Salary came today: 6,500,000"), "undo/delete the last X", export, and
-chart requests.
+"""The bot's parser for typed messages: a plain expense ("45k taxi"),
+income ("Salary came today: 6,500,000"), "undo/delete the last X", export,
+and chart requests. Deterministic, offline, and the only parser there is.
 
-Model: the LLM should be the *fallback*, not the front door. Measured
-against this bot's own history, roughly 80% of expense messages use a
-vocabulary of a few dozen words with zero category ambiguity -- "taxi",
-"groceries", "football" each map to exactly one category, unanimously,
-every single time they've been logged. Handling those locally means no
-network round-trip, no cost, and it keeps working through an LLM-provider
-outage. More importantly, the field that actually matters for correctness
--- the amount -- is extracted by regex instead of asked of a model that
-has, twice in one week on this exact bot, gotten arithmetic wrong.
+Measured against this bot's own history, roughly 80% of expense messages
+use a vocabulary of a few dozen words with zero category ambiguity --
+"taxi", "groceries", "football" each map to exactly one category,
+unanimously, every single time they've been logged. The field that matters
+most for correctness -- the amount -- is extracted by regex.
 
 Every parser here is intentionally narrow and paranoid about false
-positives: it abstains (returns None, falling through to
-parse_message()/the LLM) whenever anything looks even slightly ambiguous
-or like a different intent. A wrong ABSTAIN just costs one ordinary LLM
-call. A wrong ACCEPT writes bad data (or deletes/exports the wrong thing)
--- so each one only ever fires on its own safe, unambiguous case.
-Deliberately NOT covered, and why:
-  - transfer: near-zero real usage in this bot's history (one real
-    transfer ever) -- not worth the design and test effort for something
-    practically unused.
-  - edit, search, free-text query, set_balance-by-text: all need
-    semantic judgment (which past entry does "the coffee expense" mean?
-    what does "how much did I spend" actually want?) -- this is where an
-    LLM's reasoning is doing real work, not just being expensive glue.
-  - history: already has a zero-LLM path (the /history command), so the
-    free-text version isn't worth building too.
-Lending/borrowing money isn't its own category here at all anymore --
-per an explicit product decision, it's just a plain expense (lending) or
-income (getting repaid/borrowing), same as any other. There's no
-person-name extraction to get right, because there's no separate ledger
-that needs a name to look someone's balance up in. What does need getting
-right is *direction*: paying a loan off is money out even though the
-message says "borrowed" (the income trigger for receiving one), and "Vali
-paid back 300k" is money in. Anything pairing a loan word with a
-pay/return verb goes through _try_debt_repayment, which logs only the
-unmistakable "I'm repaying" case and otherwise abstains.
+positives: it abstains (returns None) whenever anything looks even slightly
+ambiguous or like something else. An abstain records nothing and the user
+gets a reply showing what is understood (dispatch.UNKNOWN_MESSAGE), so it
+costs a retype. A wrong ACCEPT writes bad data (or deletes/exports the
+wrong thing) -- so each one only ever fires on its own safe, unambiguous
+case. Don't loosen a guard without checking it against real history.
+
+Deliberately not understood: editing or deleting a specific past entry,
+searching, declaring a balance in prose, and moving money between balance
+and savings. Free-text questions and history have slash commands instead.
+
+Lending/borrowing money isn't its own category: per an explicit product
+decision, it's just a plain expense (lending) or income (getting
+repaid/borrowing), same as any other. There's no person-name extraction to
+get right, because there's no separate ledger that needs a name to look
+someone's balance up in. What does need getting right is *direction*:
+paying a loan off is money out even though the message says "borrowed" (the
+income trigger for receiving one), and "Vali paid back 300k" is money in.
+Anything pairing a loan word with a pay/return verb goes through
+_try_debt_repayment, which logs only the unmistakable "I'm repaying" case
+and otherwise abstains.
 
 One explicit convention on top of the expense parser's inferred-from-
 history path: if the text left after the amount is removed *ends* with
@@ -51,8 +42,8 @@ Contract"), matched longest-first. This skips _MIN_VOTES/tie-breaking
 entirely (there's no ambiguity to guess about when the user just said the
 category), so it works even with zero prior history -- "45k lunch food"
 resolves locally the very first time, not just once "lunch" has been seen
-twice. New categories themselves are never invented here, or by the LLM
--- see finance.known_categories' docstring -- only /category creates one,
+twice. New categories themselves are never invented here -- see
+finance.known_categories' docstring -- only /category creates one,
 explicitly, on request.
 
 Words with no category signal ("for", "the", "paid", ...) are stripped
@@ -60,15 +51,10 @@ before any voting -- see _STOPWORDS for why that's load-bearing rather
 than cosmetic.
 
 When an expense's category genuinely can't be resolved (new vocabulary,
-no explicit category word), _try_expense doesn't abstain either: it logs
-as "Other" with category_confirmed=False, so dispatch.py attaches a
-one-tap recategorize prompt instead of asking the LLM to guess. This is
-what makes lending money ("Gave Aziz 300,000") work locally on the very
-first use, with no LLM call at all.
-
-Gated behind settings.local_parser_enabled so it can be A/B'd against
-real messages before being trusted -- see dispatch.py's build_response(),
-the only call site.
+no explicit category word), _try_expense doesn't abstain: it logs as
+"Other" with category_confirmed=False, so dispatch.py attaches a one-tap
+recategorize prompt. That is what makes lending money ("Gave Aziz
+300,000") work on the very first use.
 """
 
 from __future__ import annotations
@@ -90,24 +76,18 @@ from expense_ai.models.schemas import (
     IncomeIntent,
 )
 
-# Substrings that strongly suggest a different intent than a plain expense --
-# if any of these appear, abstain rather than guess. Mined from the exact
-# phrasing parser.py's own prompt documents for each intent, since that's
-# the closest thing to ground truth for how the LLM is told to tell them
-# apart. Checked against the message padded with a leading/trailing space,
-# so entries with surrounding spaces still match at the very start/end.
-# Income-ish phrasing ("salary", "got paid", "borrowed", "paid me back",
-# ...) isn't here anymore -- it's a positive trigger for _try_income below
-# instead, now that there's no settle_debt intent left for it to be
-# ambiguous with. "owe"/"loan" stay here since they read more like a
-# state ("I owe Vali") than an event -- not confidently one direction or
-# the other. Similarly "delete"/"remove"/"undo" and "export"/"chart"/etc.
-# stay here too: _try_undo_last/_try_export/_try_chart handle the
-# confident, simple case earlier, and this list is what stops anything
-# more complex from falling through and being misread as a brand new
-# expense instead of reaching the LLM.
+# Substrings that strongly suggest this is not a new expense -- if any of
+# these appear, abstain rather than guess. Checked against the message
+# padded with a leading/trailing space, so entries with surrounding spaces
+# still match at the very start/end. Income-ish phrasing ("salary",
+# "borrowed", "paid me back", ...) is a positive trigger for _try_income
+# instead. "owe"/"loan" stay here since they read more like a state ("I owe
+# Vali") than an event. "delete"/"export"/"chart" and friends are here too:
+# _try_undo_last/_try_export/_try_chart take the confident, simple case
+# first, and this list stops anything more complex from being misread as a
+# brand new expense.
 _NON_EXPENSE_SIGNALS: tuple[str, ...] = (
-    # set_balance -- a *state*, not an event; must never be read as an expense
+    # a stated balance -- a *state*, not an event; must never be read as an expense
     " i have", "i've got", "i actually have", "actual balance", "my balance",
     "balance is", "total is", "saved up", "on my card",
     # transfer
@@ -122,19 +102,27 @@ _NON_EXPENSE_SIGNALS: tuple[str, ...] = (
     # "paid of" also matches "paid off" (and the common typo of it).
     "paid back", "payed back", "pay back", "repaid", "repay", "paid of",
     "payed of", "pay of", "returned", "gave back", "give back",
-    # savings_goal doesn't exist as an intent anymore, but "savings goal" /
-    # "my goal" is a statement of intent, not a transaction -- still not an
-    # expense. "saving <amount> for <thing>" is handled separately by
+    # "savings goal" / "my goal" is a statement of intent, not a transaction
+    # -- not an expense. "saving <amount> for <thing>" is handled separately by
     # _mentions_saving_for below, since the amount sitting between "saving"
     # and "for" means a plain substring check here would miss it.
     "savings goal", "my goal",
-    # edit / delete / search
+    # editing / deleting / searching
     "actually it was", "should be", "change the", "rename", "correct the",
     "delete", "remove", "undo", "find the", "search for", "list my",
     # export / chart / history
     "export", " csv", "xlsx", " pdf", "chart", "graph", "history",
-    # query
+    # questions
     "how much", "what did", "what's my", "when did", "why did",
+)
+
+# A message opening with one of these is asking for something to be shown or
+# changed, not reporting money -- and its number is a threshold or a new
+# value. Without this, "show everything over 500000" or "change grocery
+# expense to 95000" would be recorded as a brand new expense. Checked after
+# undo/export/chart, so "show me a pie chart" still draws one.
+_COMMAND_VERBS: frozenset[str] = frozenset(
+    {"show", "list", "find", "search", "change", "edit", "update", "set", "correct", "rename", "move"}
 )
 
 _INCOME_TRIGGERS: tuple[str, ...] = (
@@ -210,8 +198,8 @@ _MAX_WORDS = 10
 # listing. Deliberately includes generic money verbs ("paid", "bought",
 # ...): they describe the transaction, never its category -- "paid" had
 # already been observed voting wrongly with total confidence.
-# Filtering too aggressively here is the safe direction (an abstain costs
-# nothing; see this module's docstring), so err that way when adding.
+# Filtering too aggressively here is the safe direction (it just means
+# "Other" plus a one-tap fix), so err that way when adding.
 _STOPWORDS: frozenset[str] = frozenset(
     {
         # articles, conjunctions, prepositions
@@ -370,7 +358,7 @@ def _resolve_category(session: Session, remaining_text: str) -> tuple[str, str] 
 
     top = votes.most_common(2)
     if len(top) > 1 and top[0][1] == top[1][1]:
-        return None  # tied vote -- don't guess, let the LLM disambiguate
+        return None  # tied vote -- don't guess
 
     category = top[0][0]
     description = " ".join(w.capitalize() for w in matched_tokens)
@@ -396,10 +384,9 @@ def _try_expense(session: Session, stripped: str) -> ExpenseIntent | None:
         return ExpenseIntent(amount=amount, currency=currency, category=category, description=description)
 
     # Confirmed to be a plain expense (single amount, none of the other-
-    # intent signals below matched) but the category genuinely can't be
-    # resolved -- log it now as "Other" rather than asking the LLM to
-    # guess; dispatch.py attaches a one-tap recategorize prompt since
-    # category_confirmed=False.
+    # intent signals matched) but the category genuinely can't be resolved
+    # -- log it as "Other"; dispatch.py attaches a one-tap recategorize
+    # prompt since category_confirmed=False.
     description = _clean_description(remaining) or "Expense"
     return ExpenseIntent(
         amount=amount, currency=currency, category="Other", description=description, category_confirmed=False
@@ -419,7 +406,7 @@ def _mentions_loan_repayment(padded: str) -> bool:
 
 def _try_debt_repayment(stripped: str, padded: str) -> ExpenseIntent | None:
     """The user paying their own loan/debt back: money out, so an expense.
-    Returns None (abstain to the LLM) unless it's unmistakably the user
+    Returns None (abstain) unless it's unmistakably the user
     doing the paying -- an unstated subject, no one else in the sentence,
     and repaying as the event rather than the purpose. Logged as "Other"
     and treated as confirmed: that's where lending/borrowing lives by
@@ -452,9 +439,8 @@ def _try_income(stripped: str, padded: str) -> IncomeIntent | None:
 
 def _try_undo_last(padded: str) -> DeleteIntent | None:
     """Only the simple, unambiguous "undo/delete the last X" case -- any
-    mention of a specific amount/currency means there could be more than
-    one matching entry to disambiguate, which needs the LLM (or you,
-    being more specific)."""
+    mention of a specific amount means they have a particular entry in mind
+    that may not be the last one, so abstain."""
     if not any(word in padded for word in ("delete", "undo", "remove")):
         return None
     if "last" not in padded and "previous" not in padded:
@@ -462,11 +448,10 @@ def _try_undo_last(padded: str) -> DeleteIntent | None:
     if any(ch.isdigit() for ch in padded):
         return None
     if "loan" in padded or "debt" in padded:
-        # Lending/borrowing is just an Expense/Income row now, not its own
-        # ledger -- there's no reliable way to tell "the last one" apart
-        # from any other expense without a keyword search, so let the LLM
-        # (which can build a "search"-targeted delete) handle this instead
-        # of guessing "last_expense" and maybe deleting the wrong thing.
+        # Lending/borrowing is just an Expense/Income row, not its own
+        # ledger -- "the last loan" can't be told apart from any other
+        # entry, so abstain rather than guess "last_expense" and maybe
+        # delete the wrong thing.
         return None
 
     if "income" in padded:
@@ -483,7 +468,7 @@ def _try_export(padded: str) -> ExportIntent | None:
         return None
     fmt = next((code for word, code in _EXPORT_FORMAT_WORDS if word in padded), None)
     if fmt is None:
-        return None  # ambiguous format -- let the LLM ask/decide
+        return None  # no format named -- don't pick one for them
 
     period = "all_time"
     if "this week" in padded:
@@ -516,17 +501,9 @@ def categorize_description(session: Session, description: str) -> str | None:
     reply after /sync's "log missed expense" button. The same two rules
     _try_expense uses (an explicit trailing category word, then the
     history vote), and the same paranoia: None means "not sure", never a
-    guess, so the caller can fall back to the LLM.
-
-    Exists because that step used to ask the LLM alone and fall back to
-    "Other" when it failed, so with the provider down every missed expense
-    landed in Other -- "Groceries" and "transportation expenses" included,
-    words this module already resolves from history. Unlike
-    try_parse_locally there's no intent to second-guess here (the button
-    already said "expense"), so the _NON_EXPENSE_SIGNALS guard doesn't
-    apply."""
-    if not settings.local_parser_enabled:
-        return None
+    guess. Unlike try_parse_locally there's no intent to second-guess here
+    (the button already said "expense"), so the _NON_EXPENSE_SIGNALS guard
+    doesn't apply."""
     text = description.strip()
     if not text:
         return None
@@ -538,15 +515,9 @@ def categorize_description(session: Session, description: str) -> str | None:
 
 
 def try_parse_locally(session: Session, text: str) -> AnyIntent | None:
-    """Attempt to classify ``text`` locally, without the LLM, across the
-    handful of intent shapes covered here (expense, income, "undo/delete
-    the last X", export, chart). Returns None (abstain) for anything not
-    a confident, unambiguous match -- the caller falls through to
-    parse_message() in that case. Never raises; this is a pure
-    best-effort shortcut tried before the LLM."""
-    if not settings.local_parser_enabled:
-        return None
-
+    """Parse ``text`` into one of the intent shapes covered here (expense,
+    income, "undo/delete the last X", export, chart). Returns None (abstain)
+    for anything not a confident, unambiguous match. Never raises."""
     stripped = text.strip()
     if not stripped or stripped.endswith("?"):
         return None
@@ -566,6 +537,9 @@ def try_parse_locally(session: Session, text: str) -> AnyIntent | None:
     chart_intent = _try_chart(padded)
     if chart_intent is not None:
         return chart_intent
+
+    if padded.split()[0] in _COMMAND_VERBS:
+        return None
 
     # Before income: "borrowed" is an income trigger, but "payed of borrowed
     # money" is the opposite. For these messages the only outcomes are a

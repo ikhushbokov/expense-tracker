@@ -1,4 +1,4 @@
-"""Handlers for editing, deleting, searching, and exporting entries."""
+"""Handlers for undoing the last entry and for exporting."""
 
 from __future__ import annotations
 
@@ -9,104 +9,9 @@ from pathlib import Path
 
 from expense_ai.config import settings
 from expense_ai.database import repository, session_scope
-from expense_ai.database.models import Expense, Transfer
-from expense_ai.finance import coerce_category, describe_transfer, format_amount
-from expense_ai.models.schemas import DeleteIntent, EditIntent, ExportIntent, SearchIntent
+from expense_ai.finance import describe_transfer, format_amount
+from expense_ai.models.schemas import DeleteIntent, ExportIntent
 from expense_ai.periods import resolve_period
-
-
-def _find_target_expense(session, intent: EditIntent) -> Expense | None:
-    if intent.target == "search":
-        start, end = resolve_period(intent.period)
-        matches = repository.list_expenses(
-            session, start=start, end=end, category=intent.category, keyword=intent.keyword
-        )
-        if matches:
-            return matches[0]
-        # Nothing matched -- this bot has exactly one user, so fall back to
-        # the most recent expense rather than refusing outright (they most
-        # likely just described it differently than it was stored).
-    return repository.last_expense(session)
-
-
-def _find_target_transfer(
-    session, *, amount: float | None = None, currency: str | None = None
-) -> Transfer | None:
-    """Most recent transfer, optionally narrowed by amount/currency so it
-    picks the one the user actually named when more than one could match
-    (e.g. savings holding both a USD and a UZS adjustment)."""
-    if amount is not None or currency is not None:
-        matches = repository.list_transfers(session, amount=amount, currency=currency)
-        if matches:
-            return matches[0]
-        # Nothing matched that amount/currency -- fall back to the global
-        # last rather than silently doing nothing.
-    return repository.last_transfer(session)
-
-
-def handle_edit(intent: EditIntent) -> str:
-    with session_scope() as session:
-        if intent.target == "last_income":
-            income = repository.last_income(session)
-            if income is None:
-                return "You don't have any income entries yet."
-            if intent.new_amount is None and intent.new_description is None:
-                return "Tell me what to change on the income entry — amount or description."
-            before = format_amount(income.amount, income.currency)
-            changed = False
-            if intent.new_amount is not None and intent.new_amount != income.amount:
-                income.amount = intent.new_amount
-                changed = True
-            if intent.new_description is not None and intent.new_description != income.description:
-                income.description = intent.new_description
-                changed = True
-            if not changed:
-                return f"That's already what I have: {before}."
-            session.flush()
-            return f"✏️ Updated income: {before} → {format_amount(income.amount, income.currency)}"
-
-        if intent.target == "last_transfer":
-            transfer = _find_target_transfer(session, amount=intent.match_amount, currency=intent.match_currency)
-            if transfer is None:
-                return "You don't have any balance/savings adjustments or transfers yet."
-            if intent.new_amount is None:
-                return "Tell me the corrected amount for that adjustment/transfer."
-            before = describe_transfer(transfer)
-            if intent.new_amount == transfer.amount:
-                return f"That's already what I have: {before}."
-            updated = repository.update_transfer(session, transfer.id, amount=intent.new_amount)
-            assert updated is not None
-            after = describe_transfer(updated)
-            return f"✏️ Adjustment/transfer updated\nBefore: {before}\nAfter: {after}"
-
-        expense = _find_target_expense(session, intent)
-        if expense is None:
-            return "I couldn't find a matching expense to edit."
-
-        if intent.new_amount is None and intent.new_category is None and intent.new_description is None:
-            return "Tell me what to change — amount, category, or description."
-
-        new_category = coerce_category(session, intent.new_category) if intent.new_category is not None else None
-
-        before = f"{format_amount(expense.amount, expense.currency)} / {expense.category} / {expense.description or '-'}"
-        changed = (
-            (intent.new_amount is not None and intent.new_amount != expense.amount)
-            or (new_category is not None and new_category != expense.category)
-            or (intent.new_description is not None and intent.new_description != expense.description)
-        )
-        if not changed:
-            return f"That's already what I have: {before}."
-
-        updated = repository.update_expense(
-            session,
-            expense.id,
-            amount=intent.new_amount,
-            category=new_category,
-            description=intent.new_description,
-        )
-        assert updated is not None
-        after = f"{format_amount(updated.amount, updated.currency)} / {updated.category} / {updated.description or '-'}"
-        return f"✏️ Expense updated\nBefore: {before}\nAfter: {after}"
 
 
 def handle_delete(intent: DeleteIntent) -> str:
@@ -120,63 +25,19 @@ def handle_delete(intent: DeleteIntent) -> str:
             return f"\U0001F5D1 Deleted income entry: {summary}"
 
         if intent.target == "last_transfer":
-            transfer = _find_target_transfer(session, amount=intent.amount, currency=intent.currency)
+            transfer = repository.last_transfer(session)
             if transfer is None:
                 return "You don't have any balance/savings adjustments or transfers yet."
             summary = describe_transfer(transfer)
             repository.delete_transfer(session, transfer.id)
             return f"\U0001F5D1 Deleted adjustment/transfer: {summary}"
 
-        if intent.target == "last_expense":
-            expense = repository.last_expense(session)
-            if expense is None:
-                return "You don't have any expenses yet."
-            summary = f"{format_amount(expense.amount, expense.currency)} ({expense.category})"
-            repository.delete_expense(session, expense.id)
-            return f"\U0001F5D1 Deleted expense: {summary}"
-
-        # target == "search": delete every expense matching period/category/keyword
-        start, end = resolve_period(intent.period)
-        matches = repository.list_expenses(
-            session, start=start, end=end, category=intent.category, keyword=intent.keyword
-        )
-        if not matches:
-            return "No matching expenses found to delete."
-        total_by_currency: dict[str, float] = {}
-        for expense in matches:
-            total_by_currency[expense.currency] = total_by_currency.get(expense.currency, 0.0) + expense.amount
-            repository.delete_expense(session, expense.id)
-        totals = ", ".join(format_amount(v, c) for c, v in total_by_currency.items())
-        return f"\U0001F5D1 Deleted {len(matches)} expense(s) totaling {totals}"
-
-
-def handle_search(intent: SearchIntent) -> str:
-    with session_scope() as session:
-        start, end = resolve_period(intent.period)
-        matches = repository.list_expenses(
-            session,
-            start=start,
-            end=end,
-            category=intent.category,
-            min_amount=intent.min_amount,
-            max_amount=intent.max_amount,
-            keyword=intent.keyword,
-        )
-        if not matches:
-            return "No matching expenses found."
-
-        lines = [f"Found {len(matches)} matching expense(s):"]
-        for e in matches[:20]:
-            date_str = e.datetime.strftime("%Y-%m-%d")
-            lines.append(f"{date_str} — {format_amount(e.amount, e.currency)} — {e.category} — {e.description or '-'}")
-        if len(matches) > 20:
-            lines.append(f"...and {len(matches) - 20} more.")
-        total_by_currency: dict[str, float] = {}
-        for e in matches:
-            total_by_currency[e.currency] = total_by_currency.get(e.currency, 0.0) + e.amount
-        lines.append("")
-        lines.append("Total: " + ", ".join(format_amount(v, c) for c, v in total_by_currency.items()))
-        return "\n".join(lines)
+        expense = repository.last_expense(session)
+        if expense is None:
+            return "You don't have any expenses yet."
+        summary = f"{format_amount(expense.amount, expense.currency)} ({expense.category})"
+        repository.delete_expense(session, expense.id)
+        return f"\U0001F5D1 Deleted expense: {summary}"
 
 
 def handle_export(intent: ExportIntent) -> tuple[str, Path | None]:

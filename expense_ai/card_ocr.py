@@ -1,12 +1,13 @@
-"""Local, no-LLM reading of card balances from a /sync screenshot.
+"""Reading card balances from a /sync screenshot, entirely on this machine.
 
-Used by handlers/balance_sync.py *before* the vision-LLM call, which stays
-as the fallback whenever this abstains. Two things make that safe:
+The only reader handlers/balance_sync.py has -- there is no remote
+fallback. Two things make that safe:
 
-1. It either returns a fully-verified read or None -- never a partial
-   guess. A wrong ABSTAIN costs one ordinary LLM call; a wrong ACCEPT
-   would silently corrupt the tracked balance, so ``verify_read`` below is
-   deliberately strict (see its docstring for each guard).
+1. It either returns a fully-verified read or raises UnreadableScreenshot
+   with the reason -- never a partial guess. A wrong refusal costs another
+   screenshot; a wrong ACCEPT would silently corrupt the tracked balance, so
+   ``read_problem`` below is deliberately strict (see its docstring for each
+   guard).
 2. balance_sync.py shows the itemized per-card amounts in the confirmation
    message, so a misread digit is visible to the user before anything is
    applied.
@@ -39,8 +40,7 @@ rather than in the bot process, for two measured reasons:
   subprocess it doesn't.
 
 Cold start is cheap enough to make this basically free: interpreter
-startup + imports + model load + inference measured ~1.1s end to end,
-still faster than the vision-LLM call it replaces.
+startup + imports + model load + inference measured ~1.1s end to end.
 
 The subprocess only ever does OCR and prints the raw text lines as JSON;
 all parsing and verification happens back in the parent (the pure
@@ -61,9 +61,9 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# How long to wait for the OCR subprocess before giving up and falling
-# back to the LLM. Measured cold-start end-to-end is ~1.1s; this is a
-# generous ceiling for a loaded machine, not a target.
+# How long to wait for the OCR subprocess before giving up. Measured
+# cold-start end-to-end is ~1.1s; this is a generous ceiling for a loaded
+# machine, not a target.
 OCR_TIMEOUT_SECONDS = 60.0
 
 # An amount line, matched against the text with all spaces stripped, e.g.
@@ -71,8 +71,7 @@ OCR_TIMEOUT_SECONDS = 60.0
 #
 # * The decimal separator is REQUIRED (the engine reports it inconsistently
 #   as "." or ","). If it were ever dropped, "103422606sum" would parse
-#   100x too large; demanding it means such a read abstains to the LLM
-#   instead. Thousands separators are spaces, which the engine drops
+#   100x too large; demanding it means such a read is refused instead. Thousands separators are spaces, which the engine drops
 #   entirely, so whatever separator survives is unambiguously the decimal.
 # * One OR two decimal digits, and the whole line must be *nothing but*
 #   the amount and "sum" (fullmatch). Requiring exactly two digits was a
@@ -84,10 +83,18 @@ OCR_TIMEOUT_SECONDS = 60.0
 #   *tail* and silently return 34,226.06 instead of 1,034,226.06.
 _AMOUNT_RE = re.compile(r"(\d+)[.,](\d{1,2})sum", re.IGNORECASE)
 
-# A card line, e.g. "1111 · Uzum Card", "2222·Agrobank". The trailing
-# letter requirement is what stops "8068.32sum" from being read as card
-# "8068" -- after the separator there a digit follows, not a bank name.
-_CARD_RE = re.compile(r"(\d{4})\s*[·•∙.\-]\s*(?=[A-Za-z])")
+# A card line, e.g. "1111 · Uzum Card", "2222·Agrobank". The separator may
+# come back as more than one character: a real screenshot read as
+# "3333·.Aloqabank", and allowing exactly one meant that card was "missing"
+# and /sync abstained although every amount had been read correctly. The
+# trailing letter requirement is what stops "8068.32sum" from being read as
+# card "8068" -- after the separator there a digit follows, not a bank name.
+_CARD_RE = re.compile(r"(\d{4})\s*(?:[·•∙.\-]\s*)+(?=[A-Za-z])")
+
+
+class UnreadableScreenshot(Exception):
+    """No trustworthy read. The message is written for the user: it's shown
+    in the /sync reply as the reason nothing was changed."""
 
 
 @dataclass(frozen=True)
@@ -144,13 +151,13 @@ def parse_ocr_lines(lines: list[str]) -> CardRead:
     return CardRead(items=items, cards=frozenset(cards))
 
 
-def verify_read(read: CardRead, expected_cards: frozenset[str]) -> bool:
-    """Whether ``read`` is trustworthy enough to skip the LLM entirely.
+def read_problem(read: CardRead, expected_cards: frozenset[str]) -> str | None:
+    """Why ``read`` can't be trusted, or None if it can.
 
     Every guard here exists to catch a failure actually observed while
     testing OCR engines on real screenshots:
 
-    * no configured card list -> never trust local OCR (opt-in only);
+    * no configured card list -> there is nothing to verify against;
     * no amounts found -> nothing was read, or it's a different screen;
     * a missing expected card -> a whole line was dropped, which is the
       failure that would otherwise silently undercount the total;
@@ -159,24 +166,23 @@ def verify_read(read: CardRead, expected_cards: frozenset[str]) -> bool:
       card not in the configured list), so the totals can't be trusted.
     """
     if not expected_cards:
-        return False
+        return "Screenshot sync isn't set up: add your cards' last 4 digits to SYNC_CARD_LAST4 in .env."
     if not read.amounts:
-        return False
-    if not expected_cards.issubset(read.cards):
-        logger.info(
-            "Local card OCR abstaining: expected cards %s, found %s",
-            sorted(expected_cards),
-            sorted(read.cards),
-        )
-        return False
+        return "I couldn't find any card balances in this picture."
+    missing = sorted(expected_cards - read.cards)
+    if missing:
+        return f"I couldn't find card {', '.join(missing)} in it."
     if len(read.amounts) != len(expected_cards):
-        logger.info(
-            "Local card OCR abstaining: read %d amounts for %d expected cards",
-            len(read.amounts),
-            len(expected_cards),
+        return (
+            f"I found {len(read.amounts)} balances but expected {len(expected_cards)}, one per card. "
+            "If you added or removed a card, update SYNC_CARD_LAST4 in .env."
         )
-        return False
-    return True
+    return None
+
+
+def verify_read(read: CardRead, expected_cards: frozenset[str]) -> bool:
+    """Whether ``read`` passes every guard in read_problem."""
+    return read_problem(read, expected_cards) is None
 
 
 def run_ocr_lines(image_path: str | Path) -> list[str]:
@@ -192,13 +198,12 @@ def run_ocr_lines(image_path: str | Path) -> list[str]:
     return [text for _box, text, _confidence in (result or [])]
 
 
-async def extract_card_read(image_bytes: bytes, expected_cards: frozenset[str]) -> CardRead | None:
-    """Verified local read of a /sync screenshot, or None to defer to the
-    vision LLM. Never raises: any failure (OCR stack missing, subprocess
-    crash, timeout, unparseable output) is just an abstain, since the
-    caller always has the LLM path to fall back on."""
+async def extract_card_read(image_bytes: bytes, expected_cards: frozenset[str]) -> CardRead:
+    """Verified read of a /sync screenshot. Raises UnreadableScreenshot, with
+    a reason for the user, for anything else: an unverifiable read, or the
+    OCR itself failing (stack missing, subprocess crash, timeout)."""
     if not expected_cards:
-        return None
+        raise UnreadableScreenshot(read_problem(CardRead(items=[], cards=frozenset()), expected_cards))
 
     with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as handle:
         handle.write(image_bytes)
@@ -206,18 +211,23 @@ async def extract_card_read(image_bytes: bytes, expected_cards: frozenset[str]) 
 
     try:
         lines = await _run_worker(temp_path)
-    except Exception as exc:  # noqa: BLE001 -- abstaining is always safe here
-        logger.warning("Local card OCR failed, falling back to the LLM: %s", exc)
-        return None
+    except Exception as exc:  # noqa: BLE001 -- any failure means "no read"
+        logger.warning("Card OCR failed: %s", exc)
+        lines = None
     finally:
         Path(temp_path).unlink(missing_ok=True)
 
     if lines is None:
-        return None
+        raise UnreadableScreenshot("The screenshot reader failed to run (details are in logs/bot.log).")
 
     read = parse_ocr_lines(lines)
-    if not verify_read(read, expected_cards):
-        return None
+    problem = read_problem(read, expected_cards)
+    if problem is not None:
+        logger.info(
+            "Card OCR refused a read: %s (expected %s, found %s, %d amounts)",
+            problem, sorted(expected_cards), sorted(read.cards), len(read.amounts),
+        )
+        raise UnreadableScreenshot(problem)
     return read
 
 
@@ -240,12 +250,12 @@ async def _run_worker(image_path: str) -> list[str] | None:
     except asyncio.TimeoutError:
         process.kill()
         await process.wait()
-        logger.warning("Local card OCR timed out after %.0fs", OCR_TIMEOUT_SECONDS)
+        logger.warning("Card OCR timed out after %.0fs", OCR_TIMEOUT_SECONDS)
         return None
 
     if process.returncode != 0:
         logger.warning(
-            "Local card OCR subprocess exited %s: %s",
+            "Card OCR subprocess exited %s: %s",
             process.returncode,
             stderr.decode(errors="replace").strip()[:300],
         )

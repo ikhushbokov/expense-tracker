@@ -1,8 +1,5 @@
-"""Telegram slash-commands, including the quick-access command menu.
-
-These bypass the LLM entirely -- they're direct DB queries via
-finance.py/reports.py, so they're instant and don't depend on the LLM
-provider being reachable.
+"""Telegram slash-commands, including the quick-access command menu --
+direct DB queries via finance.py/reports.py.
 """
 
 from __future__ import annotations
@@ -36,16 +33,14 @@ from expense_ai.reports import category_pie_chart
 
 WELCOME_MESSAGE = (
     "\U0001F44B Hi! I'm your personal finance assistant.\n\n"
-    "Just talk to me naturally, for example:\n"
-    "• \"Spent 85,000 on groceries\"\n"
-    "• \"Salary came today: 6,500,000\"\n"
-    "• \"How much did I spend this month?\"\n"
-    "• \"Undo the last expense\"\n"
-    "• \"Transfer 200,000 from balance to savings\"\n\n"
-    "Tip for quick expense logging: \"45000 lunch food\" (amount, "
-    "description, then a category name if you want to set it explicitly "
-    "-- otherwise I'll infer it).\n\n"
-    "Or use the quick commands:\n"
+    "Type one entry per message (one amount, 10 words at most):\n"
+    "• \"45k taxi\" — an expense\n"
+    "• \"45k lunch food\" — end with a category name to set it, "
+    "otherwise I'll infer it\n"
+    "• \"salary 6,000,000\" — income\n"
+    "• \"Vali paid me back 300k\" / \"paid off my debt 300k\" — loans\n"
+    "• \"delete the last expense\" (or income, or transfer)\n\n"
+    "Commands:\n"
     "/today — today's spending summary\n"
     "/week, /month — spending summaries (◀/▶ to page weeks/months)\n"
     "/income — this month's income (◀/▶ to page months)\n"
@@ -61,8 +56,7 @@ WELCOME_MESSAGE = (
     "— export your data, e.g. /export xlsx this_month\n"
     "/category list — show all categories\n"
     "/category add <name> — add a new one, e.g. /category add University Contract\n\n"
-    "You can also send a photo of a receipt and I'll read it automatically, "
-    "or a screenshot of your cards/accounts captioned \"sync\" to reconcile your balance.\n"
+    "To correct your balance, send a screenshot of your cards captioned \"sync\".\n"
     "Type /help any time to see this again."
 )
 
@@ -250,8 +244,8 @@ async def handle_export_command(update: Update, context: ContextTypes.DEFAULT_TY
 @restrict_to_owner
 async def handle_category_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/category list, or /category add <name> -- the only way a new
-    category gets created. Deliberately not something the LLM or
-    local_parser.py ever decides on its own (see finance.known_categories'
+    category gets created. Deliberately not something local_parser.py ever
+    decides on its own (see finance.known_categories'
     docstring): whether something deserves its own category is a real
     judgment call, so it stays yours to make, explicitly."""
     args = context.args or []

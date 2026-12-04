@@ -1,31 +1,29 @@
 # Expense AI — CLAUDE.md
 
-Personal (single-user) Telegram expense tracker. You message the bot in
-plain language; an LLM classifies the message into a typed intent, which is
-validated with Pydantic and then applied to a SQLite DB via SQLAlchemy.
-Full feature list and setup steps are in `README.md` — this file covers
-what a coding agent needs to work in the codebase productively.
+Personal (single-user) Telegram expense tracker. You type a short message,
+plain code parses it into a typed action, which is validated with Pydantic
+and applied to a SQLite DB via SQLAlchemy. Full feature list and setup
+steps are in `README.md` — this file covers what a coding agent needs to
+work in the codebase productively.
+
+**There is no LLM anywhere in this project, by the owner's explicit
+decision** (the "AI" in the name is historical). The provider had been
+failing for months while everyday use ran on the local parser. Don't add an
+LLM or other remote AI call back without being asked. The local OCR model
+used by `/sync` is not an LLM and stays.
 
 ## Architecture (read this before changing behavior)
 
-Message flow: `handlers/text.py` → `parser.parse_message` (`parser.py`,
-calls the LLM via `llm.py`) → returns one of the `AnyIntent` Pydantic
-models from `models/schemas.py` → `handlers/dispatch.py::build_response`
-performs the DB action and builds the reply → `database/repository.py` is
-the **only** module allowed to write raw queries; everything else
-(finance, handlers, exports, charts) goes through it.
+Message flow: `handlers/text.py` → `handlers/dispatch.py::build_response`
+→ `local_parser.try_parse_locally` (returns an `AnyIntent` from
+`models/schemas.py`, or None) → the DB action and reply →
+`database/repository.py` is the **only** module allowed to write raw
+queries; everything else (finance, handlers, exports, charts) goes through
+it.
 
-**The LLM never touches the database.** It only ever returns JSON, which
-is validated against a schema in `models/schemas.py` before anything is
-stored. Malformed/hallucinated output becomes `UnknownIntent`, not bad
-data. When adding a new capability, the pattern is always: new intent type
-in `models/schemas.py` + `INTENT_MODELS` → prompt update in `parser.py` →
-handling branch in `handlers/dispatch.py` (or a new handler module). The
-`history` intent (`expense_ai/history.py`, dispatched to from
-`dispatch.py`, also reachable via the `/history` command in
-`handlers/commands.py`) is a reference example of this pattern end to end,
-including a Telegram inline-keyboard reply (`BotResponse.reply_markup`)
-and its own callback handler (`handlers/history.py`) for pagination.
+`build_response` always returns a reply: when the parser returns None it
+answers with `UNKNOWN_MESSAGE` and writes nothing. Every example in that
+message is exercised by `tests/test_dispatch.py` — keep the two in step.
 
 ### Two money buckets: balance vs. savings
 
@@ -37,13 +35,14 @@ balance logic.
   `"savings"`), almost always `"balance"`.
 - `Transfer` rows represent movement between buckets (`from_account` →
   `to_account`) **or** an outside-world correction when one side is
-  `None` (`SetBalanceIntent` → `finance.reconcile_balance`). Transfers are
+  `None` (`/sync` → `finance.reconcile_balance`). Transfers are
   deliberately never counted as income/expense in summaries.
 - "Total"/"net worth" = balance + savings combined.
-- A `set_balance` intent is a *correction* ("I actually have 2,000,000"),
-  never income. A `transfer` intent is an intentional move between the two
-  buckets. Don't conflate the two when adding features — a past bug did
-  exactly that (deleting a savings entry silently became a transfer).
+- A balance correction is never income; a transfer is an intentional move
+  between the two buckets. Don't conflate the two when adding features — a
+  past bug did exactly that (deleting a savings entry silently became a
+  transfer). Nothing currently creates bucket-to-bucket transfers
+  (`finance.transfer_funds` has no caller since the LLM was removed).
 - Lending/borrowing money is deliberately just a plain `Expense`/`Income`
   now, not a separate ledger — lending is an expense, getting repaid (or
   borrowing) is income. There used to be a dedicated `Debt` model/ledger;
@@ -57,7 +56,7 @@ balance logic.
   of borrowed money" is the user paying a loan off — money out (this was
   booked as income once, inflating the balance by the amount that had just
   left). `local_parser._try_debt_repayment` owns that case: it logs only the
-  unmistakable "I'm repaying" shape and otherwise abstains to the LLM.
+  unmistakable "I'm repaying" shape and otherwise abstains.
 
 ### Categories are dynamic, not just the fixed list
 
@@ -65,44 +64,35 @@ balance logic.
 one — `finance.known_categories(session)` is the actual source of truth
 (fixed list + anything added via `/category add <name>`, stored in the
 `CustomCategory` table). Because that requires a DB session, categories
-are **not** validated/coerced in `ExpenseIntent`/`EditIntent` themselves
-(a stateless Pydantic validator can't see custom categories) — every
-caller that stores a category (`dispatch.py`'s "expense" branch,
-`edit_search.py`'s edit handling, `balance_sync.py`'s missed-transaction
-flow) is expected to run it through `finance.coerce_category(session,
-category)` first.
-New categories are only ever created by explicit `/category add` command
-— never invented by the LLM or guessed by `local_parser.py`; deciding
-"is this worth its own category" is a call left to the user.
+are **not** validated/coerced in `ExpenseIntent` itself — every caller
+that stores a category (`dispatch.py`'s "expense" branch,
+`balance_sync.py`'s missed-transaction flow) is expected to run it through
+`finance.coerce_category(session, category)` first. New categories are
+only ever created by explicit `/category add` command; deciding "is this
+worth its own category" is a call left to the user.
 
-### Local-first parsing (`local_parser.py`)
+### The parser (`local_parser.py`)
 
-Enabled via `LOCAL_PARSER_ENABLED` (on by default as of this writing).
-`dispatch.py::build_response` tries `local_parser.try_parse_locally`
-*before* calling the LLM at all, for a handful of common, unambiguous
-message shapes (plain expense, income, "undo/delete the last X", export,
-chart) — see that module's own docstring for the exact rules and why
-each intent type is or isn't covered. It's intentionally paranoid about
-false positives (wrong ABSTAIN just costs one LLM call; wrong ACCEPT
-writes bad data), and when an expense's category can't be confidently
-resolved it still doesn't call the LLM — it logs the expense as "Other"
-with `category_confirmed=False`, and `dispatch.py` attaches a one-tap
-recategorize keyboard instead of asking the LLM to guess.
+It covers plain expense, income, "undo/delete the last X", export and
+chart — see that module's docstring for the rules. It's intentionally
+paranoid about false positives: an abstain records nothing and costs a
+retype, a wrong accept writes bad data. `_COMMAND_VERBS` exists because
+"show everything over 500000" or "change grocery expense to 95000" would
+otherwise be recorded as new expenses. When an expense's category can't be
+confidently resolved it logs "Other" with `category_confirmed=False` and
+`dispatch.py` attaches a one-tap recategorize keyboard. Check a rule change
+against the real message history before trusting it.
 
 The "What was this for?" step after `/sync`'s "log missed expense" button
-(`balance_sync.handle_missed_transaction_description`) also tries
-`local_parser.categorize_description` before the LLM. It used to be
-LLM-only with an "Other" fallback, so while the provider was returning
-404s every missed expense landed in Other — "Groceries" included. The
-user's own wording is kept as the description when the local parser places
-it; the LLM is only consulted when it abstains.
+(`balance_sync.handle_missed_transaction_description`) uses
+`local_parser.categorize_description` and the same one-tap keyboard.
 
 ### Local `/sync` screenshot OCR (`card_ocr.py`)
 
-`handlers/balance_sync.py` tries `card_ocr.extract_card_read` before its
-vision-LLM call, so a `/sync` normally costs nothing and keeps working
-during an outage. Two design points that are load-bearing and were both
-settled by measurement (numbers in that module's docstring):
+`handlers/balance_sync.py` reads every `/sync` screenshot with
+`card_ocr.extract_card_read`; there is no other reader. Two design points
+that are load-bearing and were both settled by measurement (numbers in
+that module's docstring):
 
 - **RapidOCR (PP-OCRv4 via onnxruntime), not Tesseract.** Tesseract
   misreads digits on this app's font in a consistent `3`→`5` way in every
@@ -115,17 +105,20 @@ settled by measurement (numbers in that module's docstring):
   (`del engine; gc.collect()` recovered 8MB of 168MB), and inference is
   ~1.1s of CPU that would block the asyncio event loop. A process that
   exits returns everything; measured parent RSS stays flat at ~22MB across
-  repeated syncs. Cold start is ~1.1s end to end, still faster than the
-  LLM call it replaces.
+  repeated syncs. Cold start is ~1.1s end to end.
 
-`verify_read` is the safety boundary: it only trusts a read when every
-card in `SYNC_CARD_LAST4` was found *and* the amount count matches, and
-requires the two decimal places (a dropped separator would read
-`1034226.06` as `103422606`). Anything else abstains → LLM. Keep it that
-way: unlike a miscategorized expense, a wrong number here writes a
-corrupted balance. The reply also itemizes each card's amount rather than
-only the total, which is what makes a misread catchable by the user before
-they tap a button — don't collapse that back to a single figure.
+`read_problem` (and `verify_read`, its boolean form) is the safety
+boundary: it only trusts a read when every card in `SYNC_CARD_LAST4` was
+found *and* the amount count matches, and amounts need their decimal
+separator (a dropped one would read `1034226.06` as `103422606`). Anything
+else raises `UnreadableScreenshot`, whose message is shown to the user,
+and nothing is written. Keep it that way: unlike a miscategorized expense,
+a wrong number here writes a corrupted balance. Because there's no
+fallback, an OCR quirk now fails the sync outright — fix the parsing of
+that quirk (with its verbatim OCR lines as a test) rather than loosening a
+guard. The reply also itemizes each card's amount rather than only the
+total, which is what makes a misread catchable by the user before they tap
+a button — don't collapse that back to a single figure.
 
 **Leaving a card out of the total.** Each card is a button under the sync
 message; tapping it re-renders the whole message with that card not
@@ -148,16 +141,17 @@ things are load-bearing:
   tracked balance is unexplainable weeks later. The selection is per sync
   and is not remembered for the next one.
 
-There used to be a free-text `query` intent (read-only "how much did I
-spend"/"what's my balance" questions) and a receipt-photo OCR → LLM
-classification flow (`ocr.py`, `Receipt` model). Both were removed: the
-owner uses the equivalent slash commands (`/budget`, `/today`, `/month`,
-`/total`, `/biggest`, ...) instead of free-text queries, and always types
-expenses directly rather than photographing receipts. `handlers/photo.py`
-now only routes `/sync` screenshots (see `balance_sync.py`) and points any
-other photo back to typing the expense. Don't reintroduce either without
-checking this is still true — see the "Product preferences" section below
-for the general LLM-minimization direction this bot is moving in.
+`handlers/photo.py` only routes `/sync` screenshots and points any other
+photo back to typing the expense.
+
+### What the LLM removal dropped
+
+Editing or deleting a specific past entry by description, search, declaring
+a balance or savings in prose, savings transfers, free-text history, the
+retry queue for LLM outages, and receipt-photo/free-text-query features
+removed earlier. If the owner wants one back, build it as a slash command
+or buttons. Existing databases may still contain orphan tables
+(`pending_messages`, `debts`, `savings_goals`, `receipts`); they're unread.
 
 ### Category drill-down (`/month`, `/week`)
 
@@ -186,26 +180,13 @@ into the right period without a third format to keep in sync.
 Not wired into `/today` or `/income` — scoped to `/month`/`/week` only,
 matching where the request for this came from.
 
-### Resilience / outage queue
-
-If the LLM is unreachable, `parser.parse_message` raises `llm.LLMError`;
-`handlers/text.py` catches it, stores the raw text in `PendingMessage`,
-and tells the user plainly. `handlers/retry.py` runs on a
-`RETRY_QUEUE_INTERVAL_SECONDS` job (default 60s), replays queued messages
-through the same `dispatch.build_response` path once the LLM is back, and
-sends the normal reply (prefixed to indicate it was queued) via
-`send_response_via_bot`. Keep `build_response` the single source of truth
-for "what happens for intent X" — both the live path and the retry path
-depend on it staying decoupled from *how* the reply is delivered.
-
 ### Timezone
 
 There is no per-request timezone handling — the whole app assumes the
 process's own system clock *is* the user's local time, and everywhere
 uses naive `dt.datetime.now()`/`dt.date.today()` (period boundaries in
 `periods.py`, storage defaults in `database/models.py`/`repository.py`,
-history-log dates in `history.py`, "today's date" fed to the LLM in
-`parser.py`). `bot.py::_apply_timezone()` sets `TZ` (from `settings.timezone`,
+history-log dates in `history.py`). `bot.py::_apply_timezone()` sets `TZ` (from `settings.timezone`,
 env var `TZ`) and calls `time.tzset()` once at startup specifically so
 that assumption holds — this matters most for Docker, where the
 container's clock defaults to UTC regardless of the host machine's
@@ -298,49 +279,15 @@ verified on 3.12, which is also what the Dockerfile pins.
 - Multi-currency amounts are **additive, not converted** — there's no
   exchange-rate source, so balances/summaries report each currency
   separately. Don't introduce implicit currency conversion.
-- Categories are a fixed list (`CATEGORIES` in `models/schemas.py`);
-  unknown categories from the LLM are coerced to `"Other"` by a validator,
-  not rejected. Anything edible/drinkable (meals, snacks, coffee, any
-  drink) is categorized `"Food"` — there is deliberately no separate
+- Anything edible/drinkable (meals, snacks, coffee, any drink) is
+  categorized `"Food"` — there is deliberately no separate
   "Coffee"/"drinks" category; specifics belong in the description instead
   (e.g. "Cold drink"). This was an explicit product decision, not an
   oversight — don't reintroduce a food-adjacent category without asking.
-- `handlers/edit_search.py::handle_edit` always checks whether a requested
-  edit would actually change anything (compares each `new_*` field against
-  the current value) before writing, and replies "That's already what I
-  have: ..." instead of a false-positive "Expense updated" when nothing
-  changed. Keep this check when touching that function — a silent no-op
-  that claims success reads as a bug (this was reported as one).
-- Finding *which* expense an edit/delete targets (`target="search"`) uses
-  `period`/`category`/`keyword` to narrow, and falls back to the most
-  recent expense if nothing matches, rather than refusing — see
-  `_find_target_expense` in `edit_search.py`. `list_expenses`'s keyword
-  filter matches category too, not just description/notes, so "the food
-  expense" finds something even when the description doesn't say "food".
 
 ## Product preferences (from prior sessions)
 
-- This is genuinely single-user (the owner). Don't add aggressive
-  guardrails/refusals for "out of scope" requests in the LLM prompt or
-  handlers — the owner explicitly wants to be able to tell the bot
-  unusual things (e.g. ad-hoc card-balance corrections) and have it
-  figure out how to store them, not get filtered/refused.
-- Cost-consciousness matters: the LLM model has been switched before
-  specifically to reduce per-message cost (currently configured via
-  `LLM_MODEL` in `.env`, default `gpt-4o-mini` in `config.py`). Don't
-  casually suggest swapping to a more expensive model without flagging
-  the cost tradeoff.
-- Ongoing direction: minimize LLM usage generally, not just cost per call
-  — features get moved to `local_parser.py` or plain slash commands
-  whenever a shape is common/deterministic enough (see git history around
-  the Debt/SavingsGoal removal, `/category`, and the free-text query/
-  receipt-OCR removal for the pattern). When a feature is genuinely
-  free-text/open-ended in a way a command can't replace (e.g. a totally
-  novel message that doesn't fit any known shape), the LLM stays as a
-  last-resort fallback rather than being ripped out — the goal is fewer
-  calls in the common path, not zero LLM infrastructure. Financial writes
-  with no confirmation step before applying (e.g. `set_balance`) are
-  intentionally kept on the LLM rather than a local parser even where one
-  would be technically easy to write — a locally-misparsed amount there
-  would silently corrupt the tracked balance with nothing to catch it,
-  unlike a miscategorized expense (which just needs a tap to fix).
+- Single-user (the owner).
+- No LLM or remote AI calls (see the top of this file).
+- Financial writes err on the side of doing nothing: an unreadable message
+  or screenshot is refused with a reason, never guessed.

@@ -1,13 +1,13 @@
-"""Tests for the caption check that routes a photo to balance-sync vs receipt OCR,
-and for build_sync_mismatch_response's Python-side summation (given a
-cards-screenshot data URL -- the LLM only ever lists individual balances)."""
+"""Tests for the caption check that routes a photo to balance-sync, the
+sync reply built from a card read, and the "what was this for?" follow-up."""
 
 from __future__ import annotations
 
 import asyncio
 
-from expense_ai.database import session_scope
-from expense_ai.finance import reconcile_balance
+from expense_ai.card_ocr import CardRead, UnreadableScreenshot
+from expense_ai.database import repository, session_scope
+from expense_ai.finance import get_balances, reconcile_balance
 from expense_ai.handlers import balance_sync
 from expense_ai.handlers.balance_sync import is_sync_photo
 
@@ -29,49 +29,53 @@ def test_no_caption_is_not_a_sync():
     assert not is_sync_photo("")
 
 
-def test_receipt_style_caption_is_not_a_sync():
+def test_unrelated_caption_is_not_a_sync():
     assert not is_sync_photo("lunch with team")
 
 
-class _FakeLLMClient:
-    """Stands in for expense_ai.llm.llm_client: returns a fixed
-    {"amounts": [...], "currency": ...} instead of calling out. Accepts
-    (and ignores) image_data_url/response_schema so it matches
-    complete_json's real signature."""
+def _fake_read(monkeypatch, amounts):
+    read = CardRead(items=[(None, a) for a in amounts], cards=frozenset())
 
-    def __init__(self, amounts, currency="UZS"):
-        self._amounts = amounts
-        self._currency = currency
+    async def fake_extract(_image_bytes, _expected):
+        return read
 
-    async def complete_json(self, system_prompt, user_prompt, temperature=0.1, image_data_url=None, response_schema=None):
-        return {"amounts": self._amounts, "currency": self._currency}
+    monkeypatch.setattr(balance_sync, "extract_card_read", fake_extract)
 
 
-_DUMMY_IMAGE_DATA_URL = "data:image/jpeg;base64,dGVzdA=="
+def _unreadable(monkeypatch, reason):
+    async def fake_extract(_image_bytes, _expected):
+        raise UnreadableScreenshot(reason)
+
+    monkeypatch.setattr(balance_sync, "extract_card_read", fake_extract)
 
 
-def test_sums_extracted_amounts_in_python_not_via_llm(monkeypatch):
-    """The exact real-incident regression check: the LLM lists each card
-    balance (never asked to add them), and Python computes the total --
-    this is the fix for a wrong LLM-computed total that hit production
-    twice. 968.32 + 15,181.58 + 1,484,109.58 + 1,054,826.06 = 2,555,085.54."""
-    amounts = [968.32, 15181.58, 1484109.58, 1054826.06]
-    monkeypatch.setattr(balance_sync, "llm_client", _FakeLLMClient(amounts))
-
+def test_sums_the_card_balances_in_python(monkeypatch):
+    """968.32 + 15,181.58 + 1,484,109.58 + 1,054,826.06 = 2,555,085.54."""
+    _fake_read(monkeypatch, [968.32, 15181.58, 1484109.58, 1054826.06])
     with session_scope() as s:
         reconcile_balance(s, total_amount=1669486.20, currency="UZS", account="balance")
 
-    text, markup = asyncio.run(balance_sync.build_sync_mismatch_response(_DUMMY_IMAGE_DATA_URL))
+    text, markup = asyncio.run(balance_sync.build_sync_mismatch_response(b"img"))
     assert "2,555,085.54" in text
     assert markup is not None
 
 
-def test_no_amounts_found_abstains_gracefully(monkeypatch):
-    monkeypatch.setattr(balance_sync, "llm_client", _FakeLLMClient([]))
+def test_unreadable_screenshot_explains_why_and_changes_nothing(monkeypatch):
+    """There is no fallback reader: the reply carries the reason, offers no
+    buttons, and neither the balance nor a stored read is created."""
+    _unreadable(monkeypatch, "I couldn't find card 3333 in it.")
+    with session_scope() as s:
+        reconcile_balance(s, total_amount=500, currency="UZS", account="balance")
 
-    text, markup = asyncio.run(balance_sync.build_sync_mismatch_response(_DUMMY_IMAGE_DATA_URL))
-    assert "couldn't confidently total" in text
+    text, markup = asyncio.run(balance_sync.build_sync_mismatch_response(b"img"))
+
     assert markup is None
+    assert "nothing was changed" in text
+    assert "I couldn't find card 3333 in it." in text
+    with session_scope() as s:
+        assert get_balances(s, account="balance") == {"UZS": 500.0}
+        assert len(repository.list_transfers(s)) == 1  # only the seed
+        assert repository.get_sync_read(s, 1) is None
 
 
 # --- "What was this for?" reply after "Log missed expense" -----------------
@@ -80,16 +84,16 @@ def test_no_amounts_found_abstains_gracefully(monkeypatch):
 class _FakeMessage:
     def __init__(self):
         self.replies: list[str] = []
+        self.markups: list = []
 
-    async def reply_text(self, text, **kwargs):
+    async def reply_text(self, text, reply_markup=None):
         self.replies.append(text)
+        self.markups.append(reply_markup)
 
 
-def _seed_history_for_local_parser():
+def _seed_history():
     """Two groceries + two taxi rows: enough votes (>= _MIN_VOTES) for the
-    local parser to place those words from history alone."""
-    from expense_ai.database import repository
-
+    parser to place those words from history alone."""
     with session_scope() as s:
         for description in ("Groceries", "Groceries run"):
             repository.add_expense(s, amount=1, currency="UZS", category="Food", description=description)
@@ -97,101 +101,52 @@ def _seed_history_for_local_parser():
             repository.add_expense(s, amount=1, currency="UZS", category="Transport", description=description)
 
 
-def _enable_local_parser(monkeypatch):
-    from expense_ai import local_parser
-
-    monkeypatch.setattr(local_parser.settings, "local_parser_enabled", True)
-
-
 def _last_expense():
-    from expense_ai.database import repository
-
     with session_scope() as s:
         e = repository.last_expense(s)
         return e.category, e.description, e.amount
 
 
-def test_missed_expense_is_categorized_locally_when_the_llm_is_down(monkeypatch):
-    """Regression: with the provider returning 404 every missed expense was
-    logged as "Other" -- "Groceries" included, a word local_parser resolves
-    from history. The LLM must not even be consulted when local resolves."""
-    _enable_local_parser(monkeypatch)
-    _seed_history_for_local_parser()
-
-    async def llm_must_not_run(_text):
-        raise AssertionError("parse_message was called although the local parser could place it")
-
-    monkeypatch.setattr(balance_sync, "parse_message", llm_must_not_run)
+def _reply(kind, amount, description):
     message = _FakeMessage()
-    asyncio.run(balance_sync.handle_missed_transaction_description(message, "expense", 179562.0, "UZS", "Groceries"))
+    asyncio.run(balance_sync.handle_missed_transaction_description(message, kind, amount, "UZS", description))
+    return message
 
+
+def test_missed_expense_is_categorized_from_history():
+    _seed_history()
+    message = _reply("expense", 179562.0, "Groceries")
     assert _last_expense() == ("Food", "Groceries", 179562.0)
     assert "(Food)" in message.replies[0]
+    assert message.markups[0] is None  # placed confidently, nothing to fix
 
 
-def test_missed_expense_keeps_the_users_own_wording_as_the_description(monkeypatch):
-    _enable_local_parser(monkeypatch)
-    _seed_history_for_local_parser()
-    monkeypatch.setattr(balance_sync, "parse_message", lambda _t: (_ for _ in ()).throw(AssertionError("LLM called")))
-
-    asyncio.run(
-        balance_sync.handle_missed_transaction_description(_FakeMessage(), "expense", 26924.0, "UZS", "transportation expenses, taxi")
-    )
+def test_missed_expense_keeps_the_users_own_wording_as_the_description():
+    _seed_history()
+    _reply("expense", 26924.0, "transportation expenses, taxi")
     category, description, _ = _last_expense()
     assert category == "Transport"
     assert description == "transportation expenses, taxi"  # not the parser's capitalized token list
 
 
-def test_explicit_trailing_category_word_is_honoured(monkeypatch):
+def test_explicit_trailing_category_word_is_honoured():
     """No history needed -- "... education" names the category outright."""
-    _enable_local_parser(monkeypatch)
-    monkeypatch.setattr(balance_sync, "parse_message", lambda _t: (_ for _ in ()).throw(AssertionError("LLM called")))
-
-    asyncio.run(balance_sync.handle_missed_transaction_description(_FakeMessage(), "expense", 1600000.0, "UZS", "driver license fee education"))
+    _reply("expense", 1600000.0, "driver license fee education")
     assert _last_expense()[0] == "Education"
 
 
-def test_falls_back_to_the_llm_when_local_is_unsure(monkeypatch):
-    from expense_ai.models.schemas import ExpenseIntent
-
-    _enable_local_parser(monkeypatch)  # empty history -> local abstains
-
-    async def fake_llm(_text):
-        return ExpenseIntent(amount=5000, category="Bills", description="Transaction commission")
-
-    monkeypatch.setattr(balance_sync, "parse_message", fake_llm)
-    asyncio.run(balance_sync.handle_missed_transaction_description(_FakeMessage(), "expense", 5000.0, "UZS", "bank thing"))
-    assert _last_expense() == ("Bills", "Transaction commission", 5000.0)
-
-
-def test_falls_back_to_other_when_local_is_unsure_and_the_llm_is_down(monkeypatch):
-    from expense_ai.llm import LLMError
-
-    _enable_local_parser(monkeypatch)
-
-    async def llm_down(_text):
-        raise LLMError("404 model not found")
-
-    monkeypatch.setattr(balance_sync, "parse_message", llm_down)
-    asyncio.run(balance_sync.handle_missed_transaction_description(_FakeMessage(), "expense", 5000.0, "UZS", "something odd"))
+def test_unplaceable_missed_expense_is_other_with_one_tap_category_buttons():
+    message = _reply("expense", 5000.0, "something odd")
     assert _last_expense() == ("Other", "something odd", 5000.0)
+    buttons = [b.callback_data for row in message.markups[0].inline_keyboard for b in row]
+    with session_scope() as s:
+        expense_id = repository.last_expense(s).id
+    assert f"recat:{expense_id}:Food" in buttons
 
 
-def test_local_parser_off_leaves_the_old_llm_only_behaviour(monkeypatch):
-    """LOCAL_PARSER_ENABLED=false must still mean "don't use the local
-    parser" here too, not a silent exception for this one flow."""
-    from expense_ai import local_parser
-    from expense_ai.models.schemas import ExpenseIntent
-
-    monkeypatch.setattr(local_parser.settings, "local_parser_enabled", False)
-    _seed_history_for_local_parser()
-    calls = []
-
-    async def fake_llm(text):
-        calls.append(text)
-        return ExpenseIntent(amount=1, category="Shopping", description="Groceries")
-
-    monkeypatch.setattr(balance_sync, "parse_message", fake_llm)
-    asyncio.run(balance_sync.handle_missed_transaction_description(_FakeMessage(), "expense", 1.0, "UZS", "Groceries"))
-    assert len(calls) == 1
-    assert _last_expense()[0] == "Shopping"
+def test_missed_income_is_logged_with_the_reply_as_description():
+    message = _reply("income", 9000.0, "cashback")
+    with session_scope() as s:
+        income = repository.last_income(s)
+        assert (income.description, income.amount) == ("cashback", 9000.0)
+    assert message.markups[0] is None

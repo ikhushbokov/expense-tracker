@@ -61,10 +61,10 @@ def no_spend_streak_days(session: Session, *, today: dt.date | None = None) -> i
 def known_categories(session: Session) -> list[str]:
     """Fixed CATEGORIES plus any custom ones added via /category, "Other"
     always last. The single place fixed + custom categories are combined
-    -- ExpenseIntent/EditIntent don't validate categories themselves
-    anymore (a stateless Pydantic validator can't see the custom-category
-    table), so every caller that stores a category should run it through
-    coerce_category() below first."""
+    -- ExpenseIntent doesn't validate categories itself (a stateless
+    Pydantic validator can't see the custom-category table), so every
+    caller that stores a category should run it through coerce_category()
+    below first."""
     custom = repository.list_custom_category_names(session)
     fixed = [c for c in CATEGORIES if c != "Other"]
     return fixed + custom + ["Other"]
