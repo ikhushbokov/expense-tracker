@@ -152,6 +152,14 @@ receives, so it's the first thing to revert if polling misbehaves. The
 widget's script only displays preformatted strings from its state; keep
 arithmetic in Python.
 
+As of December 2026 Telegram refuses every `sendWidget` from this bot with
+`INPUT_MEDIA_WIDGET_NOT_ALLOWED` — even a bare widget without
+`allow_queries` — which the docs don't explain beyond widgets "rolling out
+in steps". So `/syncwidget` is left out of `BOT_COMMANDS` (hidden from the
+menu) but still registered: typing it retries, and it replies with
+Telegram's reason while widgets stay unavailable. Put it back in the menu
+once a send succeeds.
+
 `handlers/photo.py` only routes `/sync` screenshots and points any other
 photo back to typing the expense.
 
