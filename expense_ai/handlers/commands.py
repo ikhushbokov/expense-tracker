@@ -77,6 +77,7 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("dashboard", "Offline HTML dashboard"),
     BotCommand("history", "Day-by-day transaction log"),
     BotCommand("sync", "Sync tracked balance from a cards screenshot"),
+    BotCommand("syncwidget", "Trial: last sync as an interactive widget"),
     BotCommand("export", "Export your data (csv/xlsx/json/pdf)"),
     BotCommand("category", "List or add expense categories"),
     BotCommand("help", "Show usage help"),

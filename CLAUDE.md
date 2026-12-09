@@ -141,6 +141,17 @@ things are load-bearing:
   tracked balance is unexplainable weeks later. The selection is per sync
   and is not remembered for the next one.
 
+**Trial: `/syncwidget`** (`handlers/sync_widget.py`) shows the latest read
+as a Telegram HTML widget (Bot API 10.4) with a toggle per card. It is
+read-only on money and works on its own copy of the read. The installed
+python-telegram-bot speaks only Bot API 8.2, so widget methods go through
+`Bot.do_api_request`, taps arrive unparsed in `Update.api_kwargs` (a
+`TypeHandler` in group -1), and `bot.ALLOWED_UPDATES` adds `"widget_query"`
+to the library's list — that last change touches every update the bot
+receives, so it's the first thing to revert if polling misbehaves. The
+widget's script only displays preformatted strings from its state; keep
+arithmetic in Python.
+
 `handlers/photo.py` only routes `/sync` screenshots and points any other
 photo back to typing the expense.
 

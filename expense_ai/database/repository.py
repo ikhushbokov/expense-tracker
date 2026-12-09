@@ -296,6 +296,11 @@ def get_sync_read(session: Session, read_id: int) -> SyncRead | None:
     return session.get(SyncRead, read_id)
 
 
+def latest_sync_read(session: Session) -> SyncRead | None:
+    """The most recently stored screenshot read, if any is still kept."""
+    return session.scalars(select(SyncRead).order_by(SyncRead.id.desc()).limit(1)).first()
+
+
 def set_sync_read_excluded(session: Session, read_id: int, excluded: list[int]) -> SyncRead | None:
     """Replace (not mutate in place -- SQLAlchemy wouldn't see an in-place
     change to a JSON list) which card indices are left out."""

@@ -9,7 +9,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from telegram import Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 from expense_ai.config import settings
 from expense_ai.database import init_db
@@ -44,10 +44,15 @@ from expense_ai.handlers.summary import (
     handle_month_summary_callback,
     handle_week_summary_callback,
 )
+from expense_ai.handlers.sync_widget import handle_sync_widget_command, handle_widget_query
 from expense_ai.handlers.text import handle_text
 from expense_ai.logging_setup import setup_logging
 
 logger = logging.getLogger(__name__)
+
+# The library predates widgets (Bot API 10.4), so its list of update types
+# lacks "widget_query"; without it Telegram never delivers widget taps.
+ALLOWED_UPDATES = [*Update.ALL_TYPES, "widget_query"]
 
 
 async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -83,6 +88,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("sync", handle_sync_command))
     application.add_handler(CommandHandler("export", handle_export_command))
     application.add_handler(CommandHandler("category", handle_category_command))
+    application.add_handler(CommandHandler("syncwidget", handle_sync_widget_command))
     application.add_handler(CallbackQueryHandler(handle_history_callback, pattern=r"^hist:"))
     application.add_handler(CallbackQueryHandler(handle_income_callback, pattern=r"^income:"))
     application.add_handler(CallbackQueryHandler(handle_month_summary_callback, pattern=r"^summary_month:"))
@@ -93,6 +99,9 @@ def build_application() -> Application:
     application.add_handler(CallbackQueryHandler(handle_recategorize_callback, pattern=r"^recat:"))
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    # Own group: it runs for every update and returns at once unless the
+    # update is a widget tap, so it never stops the handlers above.
+    application.add_handler(TypeHandler(Update, handle_widget_query), group=-1)
     application.add_error_handler(handle_error)
 
     tzinfo = ZoneInfo(settings.timezone)
@@ -142,7 +151,7 @@ def main() -> None:
 
     application = build_application()
     logger.info("Starting bot polling...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    application.run_polling(allowed_updates=ALLOWED_UPDATES)
 
 
 if __name__ == "__main__":
