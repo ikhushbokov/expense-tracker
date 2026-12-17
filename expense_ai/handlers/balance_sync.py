@@ -343,9 +343,14 @@ async def handle_sync_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             )
     elif action in ("expense", "income"):
         chat_id = query.message.chat_id if query.message is not None else update.effective_chat.id
+        # Ask first, mark second: if the question can't be sent, the next
+        # message must not be taken as the answer to it.
+        await query.edit_message_text(
+            f"\U0001F4DD What was this {format_amount(amount, currency)} for? Reply with a short description."
+        )
         with session_scope() as session:
             repository.mark_pending_missed_transaction(session, chat_id=chat_id, kind=action, amount=amount, currency=currency)
-        text = f"\U0001F4DD What was this {format_amount(amount, currency)} for? Reply with a short description."
+        return
     else:
         return
 

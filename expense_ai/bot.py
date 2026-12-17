@@ -8,11 +8,12 @@ import os
 import time
 from zoneinfo import ZoneInfo
 
-from telegram import Update
+from telegram import ReplyParameters, Update
+from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 from expense_ai.config import settings
-from expense_ai.database import init_db
+from expense_ai.database import init_db, records_changed, start_tracking_changes
 from expense_ai.handlers.backup import send_db_backup
 from expense_ai.handlers.commands import (
     BOT_COMMANDS,
@@ -47,6 +48,7 @@ from expense_ai.handlers.summary import (
 from expense_ai.handlers.sync_widget import handle_sync_widget_command, handle_widget_query
 from expense_ai.handlers.text import handle_text
 from expense_ai.logging_setup import setup_logging
+from expense_ai.telegram_request import RetryingRequest
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +57,61 @@ logger = logging.getLogger(__name__)
 ALLOWED_UPDATES = [*Update.ALL_TYPES, "widget_query"]
 
 
+SAVED_NOTICE = (
+    "✅ Saved, but I couldn't send you the details. Don't send it again, or it will count twice."
+)
+NOT_SAVED_NOTICE = "⚠️ Something went wrong before I could answer. Nothing was saved, so please send it again."
+UNSURE_NOTICE = "⚠️ Something went wrong. Check /today before sending it again, in case it was saved."
+
+# How long to wait before one last try at a notice that couldn't be sent.
+LATE_NOTICE_DELAY_SECONDS = 60
+
+
+async def begin_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs first for every update, so handle_error can tell whether this
+    one changed any records. Works because the library runs an update's
+    handlers and its error handler in the same asyncio task."""
+    start_tracking_changes()
+
+
+def _failure_notice() -> str:
+    changed = records_changed()
+    if changed is None:
+        return UNSURE_NOTICE
+    return SAVED_NOTICE if changed else NOT_SAVED_NOTICE
+
+
+async def _send_late_notice(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        await context.bot.send_message(**context.job.data)
+    except TelegramError as exc:
+        logger.warning("Gave up on a failure notice: %s", exc)
+
+
 async def handle_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Tell the user whether the message that failed was saved. The usual
+    cause is a dropped connection after the record was written, where
+    "please try again" would make them record it twice."""
     logger.error("Unhandled exception while processing update %s", update, exc_info=context.error)
-    if isinstance(update, Update) and update.effective_message is not None:
-        await update.effective_message.reply_text(
-            "Something went wrong on my end. Your data is safe — please try again."
+    if not isinstance(update, Update) or update.effective_message is None:
+        return
+    message = update.effective_message
+    # Quotes the message (for a button tap, the bot's own one it sits under),
+    # so a notice that arrives late still says which one it's about.
+    notice = {
+        "chat_id": message.chat_id,
+        "text": _failure_notice(),
+        "reply_parameters": ReplyParameters(message.message_id, allow_sending_without_reply=True),
+    }
+    try:
+        await context.bot.send_message(**notice)
+    except TelegramError as exc:
+        logger.warning("Couldn't send the failure notice, trying once more later: %s", exc)
+        context.job_queue.run_once(
+            _send_late_notice,
+            when=LATE_NOTICE_DELAY_SECONDS,
+            data=notice,
+            name="late_failure_notice",
         )
 
 
@@ -70,7 +122,15 @@ async def _post_init(application: Application) -> None:
 
 
 def build_application() -> Application:
-    application = Application.builder().token(settings.telegram_bot_token).post_init(_post_init).build()
+    application = (
+        Application.builder()
+        .token(settings.telegram_bot_token)
+        .request(RetryingRequest())
+        .post_init(_post_init)
+        .build()
+    )
+
+    application.add_handler(TypeHandler(Update, begin_update), group=-2)
 
     application.add_handler(CommandHandler("start", handle_start))
     application.add_handler(CommandHandler("help", handle_help))

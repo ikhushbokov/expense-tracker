@@ -224,6 +224,25 @@ doesn't match `TELEGRAM_ALLOWED_USER_ID`. This is a single-user bot by
 design — see README's "Extending" section for what multi-user would
 require (not currently implemented).
 
+### When Telegram can't be reached
+
+The owner's link to Telegram drops for seconds at a time, usually right
+after a record was written, so a failed reply must never invite a retype.
+
+- `telegram_request.RetryingRequest` (every call except `getUpdates`)
+  repeats a request only if it provably never left the machine. Don't widen
+  it to read timeouts: Telegram may have delivered the message, and a second
+  "Expense recorded" looks like a double entry.
+- `bot.handle_error` says "saved" or "nothing was saved" from fact, not
+  guesswork: `bot.begin_update` (group -2) resets a `ContextVar` per update
+  and `database.session_scope` sets it when a commit changed one of
+  `_USER_RECORDS`. A new table holding the user's own data belongs in that
+  tuple. This relies on handlers and the error handler sharing one asyncio
+  task, so a handler registered with `block=False` would break it.
+- A category tap applies even when Telegram refuses to acknowledge it
+  (`handle_recategorize_callback`). The `/sync` buttons deliberately don't:
+  a correction from an hours-old screenshot would corrupt the balance.
+
 ### Proactive scheduled jobs
 
 `handlers/scheduled.py` (daily recap, month-end summary, monthly

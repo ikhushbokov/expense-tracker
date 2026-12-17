@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes
 
 from expense_ai.database import repository, session_scope
@@ -64,11 +65,20 @@ def category_keyboard(expense_id: int, categories: list[str]) -> InlineKeyboardM
 async def handle_recategorize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handles the one-tap category fix attached to an expense whose
     category the parser couldn't resolve (logged as "Other" -- see
-    build_response and balance_sync's missed-expense flow)."""
+    build_response and balance_sync's missed-expense flow).
+
+    Answering the tap only stops the button's spinner, and Telegram refuses
+    it once the tap is old (the bot was offline, the link was down). That
+    used to abort here and lose the choice, so the answer is best-effort.
+    Only this callback does that: a category is safe to apply late, while a
+    /sync correction from an old screenshot is not."""
     query = update.callback_query
     if query is None or query.data is None:
         return
-    await query.answer()
+    try:
+        await query.answer()
+    except TelegramError as exc:
+        logger.warning("Couldn't answer a category tap, applying it anyway: %s", exc)
 
     _, expense_id_str, category = query.data.split(":", 2)
     with session_scope() as session:

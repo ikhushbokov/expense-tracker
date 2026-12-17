@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Iterator
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from expense_ai.config import settings
-from expense_ai.database.models import Base, Expense, Income, Transfer
+from expense_ai.database.models import Base, CustomCategory, Expense, Income, Transfer
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,28 @@ engine = create_engine(
     connect_args={"check_same_thread": False},
 )
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+
+# Whether the update being handled has changed the user's own records, so a
+# reply that fails afterwards can say truthfully whether to send it again
+# (bot.handle_error). None means "not tracking". Bookkeeping rows (pending
+# markers, stored sync reads) don't count: to the user those aren't saved data.
+_records_changed: ContextVar[bool | None] = ContextVar("records_changed", default=None)
+_USER_RECORDS = (Expense, Income, Transfer, CustomCategory)
+
+
+def start_tracking_changes() -> None:
+    _records_changed.set(False)
+
+
+def records_changed() -> bool | None:
+    return _records_changed.get()
+
+
+@event.listens_for(Session, "after_flush")
+def _note_changed_records(session: Session, _flush_context: object) -> None:
+    touched = [*session.new, *session.deleted, *(o for o in session.dirty if session.is_modified(o))]
+    if any(isinstance(obj, _USER_RECORDS) for obj in touched):
+        session.info["records_changed"] = True
 
 
 def init_db() -> None:
@@ -114,6 +137,8 @@ def session_scope() -> Iterator[Session]:
     try:
         yield session
         session.commit()
+        if session.info.get("records_changed") and _records_changed.get() is not None:
+            _records_changed.set(True)
     except Exception:
         session.rollback()
         raise
