@@ -80,7 +80,10 @@ retype, a wrong accept writes bad data. `_COMMAND_VERBS` exists because
 "show everything over 500000" or "change grocery expense to 95000" would
 otherwise be recorded as new expenses. When an expense's category can't be
 confidently resolved it logs "Other" with `category_confirmed=False` and
-`dispatch.py` attaches a one-tap recategorize keyboard. Check a rule change
+`dispatch.py` attaches a one-tap recategorize keyboard. That includes words
+history has only ever filed under "Other": "Other" never wins the keyword
+vote, or an unplaced word would confirm itself and the buttons would stop
+appearing (this happened with "phone bill"). Check a rule change
 against the real message history before trusting it.
 
 The "What was this for?" step after `/sync`'s "log missed expense" button

@@ -158,6 +158,38 @@ def test_accepts_when_token_seen_at_least_twice():
     assert intent.category == "Subscriptions"
 
 
+def _seed_phone_bills(*categories):
+    with session_scope() as s:
+        for category in categories:
+            repository.add_expense(s, amount=1, currency="UZS", category=category, description="Phone bill")
+
+
+def test_history_of_other_never_confirms_itself():
+    """Real case: two phone bills left in "Other" made every later one a
+    confident "Other", so the recategorize buttons stopped appearing."""
+    _seed_phone_bills("Other", "Other", "Other")
+    with session_scope() as s:
+        intent = local_parser.try_parse_locally(s, "85k for the phone bill")
+        assert local_parser.categorize_description(s, "phone bill") is None
+    assert intent.category == "Other"
+    assert intent.category_confirmed is False
+
+
+def test_recategorized_history_places_the_next_one():
+    _seed_phone_bills("Bills", "Bills", "Bills", "Other")
+    with session_scope() as s:
+        intent = local_parser.try_parse_locally(s, "85k for the phone bill")
+    assert intent.category == "Bills"
+    assert intent.category_confirmed is True
+
+
+def test_typing_other_explicitly_is_still_confirmed():
+    with session_scope() as s:
+        intent = local_parser.try_parse_locally(s, "85k phone bill other")
+    assert intent.category == "Other"
+    assert intent.category_confirmed is True
+
+
 def test_abstains_on_long_message():
     _seed_history()
     text = "45000 " + " ".join(["taxi"] * 15)

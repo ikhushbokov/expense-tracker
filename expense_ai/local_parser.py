@@ -51,7 +51,8 @@ before any voting -- see _STOPWORDS for why that's load-bearing rather
 than cosmetic.
 
 When an expense's category genuinely can't be resolved (new vocabulary,
-no explicit category word), _try_expense doesn't abstain: it logs as
+no explicit category word, or words only ever filed under "Other"),
+_try_expense doesn't abstain: it logs as
 "Other" with category_confirmed=False, so dispatch.py attaches a one-tap
 recategorize prompt. That is what makes lending money ("Gave Aziz
 300,000") work on the very first use.
@@ -339,8 +340,11 @@ def _resolve_category(session: Session, remaining_text: str) -> tuple[str, str] 
     """(category, description) from this user's own history-derived
     keyword voting, or None to abstain: no token in the remaining text is
     in the learned vocabulary (genuinely new wording), the vote is tied
-    between two categories, or the total evidence is too thin (a word
-    seen exactly once isn't a real signal -- see _MIN_VOTES)."""
+    between two categories, the total evidence is too thin (a word
+    seen exactly once isn't a real signal -- see _MIN_VOTES), or "Other"
+    wins. An "Other" in history mostly means "never got placed", so it
+    can't confirm itself: "phone bill" logged as Other twice used to stop
+    the recategorize buttons from ever showing again."""
     tokens = _signal_tokens(remaining_text)
     if not tokens:
         return None
@@ -361,6 +365,8 @@ def _resolve_category(session: Session, remaining_text: str) -> tuple[str, str] 
         return None  # tied vote -- don't guess
 
     category = top[0][0]
+    if category == "Other":
+        return None
     description = " ".join(w.capitalize() for w in matched_tokens)
     return category, description
 
